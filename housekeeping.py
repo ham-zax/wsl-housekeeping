@@ -629,7 +629,7 @@ def tool(name, home):
     return next((path for path in options if path.is_file() and os.access(path, os.X_OK)), None)
 
 
-def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None):
+def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None, server_safe=False):
     cache = Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache")))
     uv_cache = Path(os.environ.get("UV_CACHE_DIR", str(cache / "uv")))
     bun_cache = Path(os.environ.get("BUN_INSTALL_CACHE_DIR", str(Path(os.environ.get("BUN_INSTALL", str(home / ".bun"))) / "install/cache")))
@@ -644,6 +644,8 @@ def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None):
     ]
     total = 0
     for name, path, args, stale_only, env in definitions:
+        if server_safe and name not in {"uv", "npm", "bun"}:
+            continue
         executable = tool(name, home)
         if executable is None or not path.is_dir() or path.is_symlink():
             continue
@@ -662,7 +664,7 @@ def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None):
         if package_busy or active(path, snapshot):
             print(f"KEEP cache {str(path)!r}: package manager or cache currently in use")
             continue
-        if name == "uv" and oversized:
+        if name == "uv" and oversized and not server_safe:
             args = ["cache", "clean", "--cache-dir", str(path)]
         print(f"{'CLEAN' if apply else 'WOULD CLEAN'} cache {str(path)!r}: {size / GIB:.2f} GiB; {' '.join([name, *args])}", flush=True)
         if apply:
@@ -682,7 +684,7 @@ def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None):
             if ledger:
                 ledger.record("cache", path, size)
         total += 1
-    for parent in [home / ".npm/_npx", home / ".nvm/.cache/bin"]:
+    for parent in ([] if server_safe else [home / ".npm/_npx", home / ".nvm/.cache/bin"]):
         if not parent.is_dir() or parent.is_symlink():
             continue
         for path in sorted(parent.iterdir()):
@@ -784,9 +786,12 @@ def main(argv=None):
     parser.add_argument("--skip-tmp", action="store_true")
     parser.add_argument("--skip-idle-caches", action="store_true")
     parser.add_argument("--skip-archive", action="store_true", help="never remove worktrees that hold local work")
+    parser.add_argument("--server-safe", action="store_true", help="only prune uv and clean eligible npm and Bun download caches")
     parser.add_argument("--daily-when-idle", action="store_true", help="for the timer: run only if the last successful --apply is 20+ hours old and the CPU is idle")
     parser.add_argument("--max-load", type=float, default=0.25, help="with --daily-when-idle, maximum 5-minute load average per CPU (default: 0.25)")
     args = parser.parse_args(argv)
+    if args.server_safe:
+        args.skip_worktrees = args.skip_artifacts = args.skip_tmp = args.skip_idle_caches = True
     if min(args.days, args.artifact_days, args.rust_cache_days, args.rust_target_max_gib, args.cache_days, args.tmp_days, args.cache_max_gib, args.tmp_max_gib, args.vhd_budget_gib, args.archive_days, args.archive_max_gib, args.idle_cache_days) < 1:
         parser.error("age and size limits must be at least one")
     if os.geteuid() == 0:
@@ -807,6 +812,8 @@ def main(argv=None):
             return 0
         ledger = DeletionLedger(state) if args.apply else None
         try:
+            if args.server_safe:
+                print("Server-safe mode: only uv prune and eligible npm and Bun download caches", flush=True)
             print(f"Mode: {'APPLY' if args.apply else 'DRY RUN'}; worktrees: {args.days}+ days; artifacts: {args.artifact_days}+ days; Rust incremental: {args.rust_cache_days}+ days in targets over {args.rust_target_max_gib} GiB; caches: {args.cache_days}+ days or over {args.cache_max_gib} GiB; idle caches: {args.idle_cache_days}+ days; archive worktrees with local work: {'off' if args.skip_archive else f'{args.archive_days}+ days'}; temp: {args.tmp_days}+ days", flush=True)
             host_before = host_usage(home)
             print_host_usage("Before:", host_before, args.vhd_budget_gib * GIB)
@@ -814,8 +821,8 @@ def main(argv=None):
             archive = None if args.skip_archive else args.archive_days
             trees = 0 if args.skip_worktrees else cleanup_worktrees(roots, args.days, args.apply, ledger, archive, state / "worktree-archives", args.archive_max_gib * GIB)
             artifacts = 0 if args.skip_artifacts else cleanup_idle_artifacts(roots, args.artifact_days, args.apply, ledger, args.rust_cache_days, args.rust_target_max_gib * GIB)
-            caches = 0 if args.skip_caches else cleanup_caches(home, args.cache_days, args.apply, args.cache_max_gib * GIB, ledger)
-            if not args.skip_caches:
+            caches = 0 if args.skip_caches else cleanup_caches(home, args.cache_days, args.apply, args.cache_max_gib * GIB, ledger, args.server_safe)
+            if not args.skip_caches and not args.server_safe:
                 caches += cleanup_codex_releases(home, args.cache_days, args.apply, ledger)
             if not args.skip_idle_caches:
                 caches += cleanup_idle_cache_dirs(Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache"))), args.idle_cache_days, args.apply, ledger)

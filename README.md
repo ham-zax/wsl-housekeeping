@@ -23,6 +23,14 @@ Apply cleanup:
 python3 housekeeping.py --apply
 ```
 
+On a Linux server, `python3 housekeeping.py --server-safe` previews a narrower
+policy. It runs uv cache prune and applies the existing age and size rules to
+npm and Bun download caches. It leaves pnpm stores, releases, worktrees,
+artifacts, temporary files, and other caches alone. Add `--apply` to execute.
+Package managers and referenced caches block cleanup. Inaccessible processes
+also stop the run: resolve the inspection problem before scheduling it.
+The server profile does not manage system journals or WSL VHD compaction.
+
 The default repository roots are `~/repo`, `~/work`, and `~/worktrees`. The script discovers
 Git repositories directly inside those roots, then inspects their registered
 worktrees. Specify other roots with repeated `--root` arguments:

@@ -288,6 +288,18 @@ class CacheSafety(unittest.TestCase):
             self.assertFalse(cache.exists())
             self.assertTrue((outside / "file").exists())
 
+    def test_server_safe_only_prunes_uv_and_skips_other_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for name in (".cache/uv", ".local/share/pnpm/store", ".npm/_npx/old"):
+                (home / name).mkdir(parents=True)
+                (home / name / "entry").write_bytes(b"x" * 8192)
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(home / ".cache"), "UV_CACHE_DIR": str(home / ".cache/uv")}), patch.object(hk, "tool", return_value=Path("/usr/bin/tool")), patch.object(hk, "process_snapshot", return_value=(set(), False)), patch.object(hk, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hk.cleanup_caches(home, 2, True, max_bytes=1, server_safe=True), 1)
+            self.assertEqual(run.call_args.args[0][1:3], ["cache", "prune"])
+            self.assertTrue((home / ".local/share/pnpm/store/entry").exists())
+            self.assertTrue((home / ".npm/_npx/old/entry").exists())
+
     def test_oversized_recent_uv_cache_uses_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
