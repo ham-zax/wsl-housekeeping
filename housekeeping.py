@@ -78,6 +78,15 @@ def supervisor(process, comm, args):
     if comm == "ssh-agent" and args[0] == "/usr/bin/ssh-agent":
         # gcr-ssh-agent's ssh-agent marks itself non-dumpable; it only holds sockets.
         return parent_matches(process, "gcr-ssh-agent", ["/usr/libexec/gcr-ssh-agent"])
+    if comm == "gpg-agent" and args[:2] == ["/usr/bin/gpg-agent", "--supervised"]:
+        return parent_matches(process, "systemd", manager)
+    if comm == "sshd" and args[0] == f"sshd: {os.environ.get('USER', '')}":
+        try:
+            parent_id = next(line.split()[1] for line in (process / "status").read_text().splitlines() if line.startswith("PPid:"))
+            parent = process.parent / parent_id
+            return parent.stat().st_uid == 0 and (parent / "comm").read_text().strip() == "sshd"
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            return False
     return False
 
 
@@ -93,6 +102,10 @@ def inspect_process(process):
     package_busy = comm in PACKAGE_PROCESSES or any(
         Path(arg).name in {"npm-cli.js", "pnpm.cjs", "yarn.js", "pip", "pip3"} for arg in args
     )
+    # Long-lived `bun run` processes are applications, not cache writers.
+    # Any package manager they start is inspected as a separate process.
+    if comm == "bun" and len(args) > 1 and args[1] == "run":
+        package_busy = False
     refs = [arg for arg in args if arg.startswith("/")]
     for entry in [process / "cwd", process / "exe", *(process / "fd").iterdir()]:
         try:
@@ -507,8 +520,8 @@ def cleanup_idle_artifacts(roots, days, apply, ledger=None, rust_days=2, rust_ma
             if "locked" in entry or "bare" in entry or not path.is_dir() or path.is_symlink() or not any(inside(path, root) for root in roots):
                 continue
             idle = idle_checkout(path, days, now)
-            snapshot, _ = process_snapshot()
-            if active(path, snapshot):
+            snapshot, busy = process_snapshot()
+            if busy or active(path, snapshot):
                 continue
             for candidate in artifact_candidates(path):
                 relative = candidate.relative_to(path)
@@ -527,8 +540,8 @@ def cleanup_idle_artifacts(roots, days, apply, ledger=None, rust_days=2, rust_ma
                 print(f"{'REMOVE' if apply else 'WOULD REMOVE'} idle artifact {str(candidate)!r}: {size / GIB:.2f} GiB", flush=True)
                 if apply:
                     # Recheck activity and Git state immediately before removal.
-                    fresh, _ = process_snapshot()
-                    if active(path, fresh) or not idle_checkout(path, days, time.time()):
+                    fresh, busy = process_snapshot()
+                    if busy or active(path, fresh) or not idle_checkout(path, days, time.time()):
                         continue
                     _, newest, mounted, incomplete = tree_usage(candidate)
                     if mounted or incomplete or time.time() - newest < days * 86400:
@@ -644,7 +657,7 @@ def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None, server_saf
     ]
     total = 0
     for name, path, args, stale_only, env in definitions:
-        if server_safe and name not in {"uv", "npm", "bun"}:
+        if server_safe and (name not in {"uv", "npm", "bun", "pnpm"} or path == home / ".pnpm-store"):
             continue
         executable = tool(name, home)
         if executable is None or not path.is_dir() or path.is_symlink():
@@ -749,7 +762,7 @@ def report_large_caches(home):
         print(f"  {str(path)!r}: {'at least ' if incomplete else ''}{size / GIB:.2f} GiB")
 
 
-def due_skip_reason(stamp, interval_hours, max_load, force_hours, now=None, loadavg=Path("/proc/loadavg")):
+def due_skip_reason(stamp, interval_hours, max_load, force_hours, now=None, loadavg=Path("/proc/loadavg"), first_attempt=None):
     """Return why a scheduled run should wait, or None when it should run now."""
     now = time.time() if now is None else now
     try:
@@ -759,7 +772,10 @@ def due_skip_reason(stamp, interval_hours, max_load, force_hours, now=None, load
     if age is not None and age < interval_hours:
         return f"last successful run {age:.1f} h ago"
     load = float(loadavg.read_text().split()[1]) / (os.cpu_count() or 1)
-    if load > max_load and (age is None or age < force_hours):
+    force_age = age
+    if force_age is None and first_attempt is not None:
+        force_age = (now - first_attempt.stat().st_mtime) / 3600
+    if load > max_load and (force_age is None or force_age < force_hours):
         return f"CPU busy (5-minute load {load:.2f} per CPU > {max_load})"
     return None
 
@@ -786,12 +802,12 @@ def main(argv=None):
     parser.add_argument("--skip-tmp", action="store_true")
     parser.add_argument("--skip-idle-caches", action="store_true")
     parser.add_argument("--skip-archive", action="store_true", help="never remove worktrees that hold local work")
-    parser.add_argument("--server-safe", action="store_true", help="only prune uv and clean eligible npm and Bun download caches")
+    parser.add_argument("--server-safe", action="store_true", help="server policy: idle artifacts, temporary files, and selected package caches")
     parser.add_argument("--daily-when-idle", action="store_true", help="for the timer: run only if the last successful --apply is 20+ hours old and the CPU is idle")
     parser.add_argument("--max-load", type=float, default=0.25, help="with --daily-when-idle, maximum 5-minute load average per CPU (default: 0.25)")
     args = parser.parse_args(argv)
     if args.server_safe:
-        args.skip_worktrees = args.skip_artifacts = args.skip_tmp = args.skip_idle_caches = True
+        args.skip_worktrees = args.skip_idle_caches = True
     if min(args.days, args.artifact_days, args.rust_cache_days, args.rust_target_max_gib, args.cache_days, args.tmp_days, args.cache_max_gib, args.tmp_max_gib, args.vhd_budget_gib, args.archive_days, args.archive_max_gib, args.idle_cache_days) < 1:
         parser.error("age and size limits must be at least one")
     if os.geteuid() == 0:
@@ -807,13 +823,17 @@ def main(argv=None):
             print("SKIP: another housekeeping run is active")
             return 0
         stamp = state / "last-success"
-        if args.daily_when_idle and (reason := due_skip_reason(stamp, 20, args.max_load, 72)):
-            print(f"SKIP: {reason}")
-            return 0
+        if args.daily_when_idle:
+            first_attempt = state / "first-attempt"
+            if not first_attempt.exists():
+                first_attempt.touch()
+            if reason := due_skip_reason(stamp, 20, args.max_load, 72, first_attempt=first_attempt):
+                print(f"SKIP: {reason}")
+                return 0
         ledger = DeletionLedger(state) if args.apply else None
         try:
             if args.server_safe:
-                print("Server-safe mode: only uv prune and eligible npm and Bun download caches", flush=True)
+                print("Server-safe mode: idle artifacts, temporary files, uv and pnpm prune, and eligible npm and Bun download caches", flush=True)
             print(f"Mode: {'APPLY' if args.apply else 'DRY RUN'}; worktrees: {args.days}+ days; artifacts: {args.artifact_days}+ days; Rust incremental: {args.rust_cache_days}+ days in targets over {args.rust_target_max_gib} GiB; caches: {args.cache_days}+ days or over {args.cache_max_gib} GiB; idle caches: {args.idle_cache_days}+ days; archive worktrees with local work: {'off' if args.skip_archive else f'{args.archive_days}+ days'}; temp: {args.tmp_days}+ days", flush=True)
             host_before = host_usage(home)
             print_host_usage("Before:", host_before, args.vhd_budget_gib * GIB)

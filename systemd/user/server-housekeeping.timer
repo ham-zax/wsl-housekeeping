@@ -1,0 +1,11 @@
+[Unit]
+Description=Check whether daily server housekeeping is due
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=30min
+RandomizedDelaySec=2min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -288,16 +288,16 @@ class CacheSafety(unittest.TestCase):
             self.assertFalse(cache.exists())
             self.assertTrue((outside / "file").exists())
 
-    def test_server_safe_only_prunes_uv_and_skips_other_stores(self):
+    def test_server_safe_prunes_uv_and_active_pnpm_store_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            for name in (".cache/uv", ".local/share/pnpm/store", ".npm/_npx/old"):
+            for name in (".cache/uv", ".local/share/pnpm/store", ".pnpm-store", ".npm/_npx/old"):
                 (home / name).mkdir(parents=True)
                 (home / name / "entry").write_bytes(b"x" * 8192)
             with patch.dict(os.environ, {"XDG_CACHE_HOME": str(home / ".cache"), "UV_CACHE_DIR": str(home / ".cache/uv")}), patch.object(hk, "tool", return_value=Path("/usr/bin/tool")), patch.object(hk, "process_snapshot", return_value=(set(), False)), patch.object(hk, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(hk.cleanup_caches(home, 2, True, max_bytes=1, server_safe=True), 1)
-            self.assertEqual(run.call_args.args[0][1:3], ["cache", "prune"])
-            self.assertTrue((home / ".local/share/pnpm/store/entry").exists())
+                self.assertEqual(hk.cleanup_caches(home, 2, True, max_bytes=1, server_safe=True), 2)
+            self.assertEqual([call.args[0][1:3] for call in run.call_args_list], [["cache", "prune"], ["store", "prune"]])
+            self.assertTrue((home / ".pnpm-store/entry").exists())
             self.assertTrue((home / ".npm/_npx/old/entry").exists())
 
     def test_oversized_recent_uv_cache_uses_clean(self):
@@ -387,6 +387,29 @@ class CacheSafety(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Cannot inspect own process 52"):
                         hk.process_snapshot(root)
 
+    def test_supervised_gpg_only_accepts_systemd_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent, agent = root / "51", root / "52"
+            parent.mkdir()
+            agent.mkdir()
+            (parent / "comm").write_text("systemd")
+            (parent / "cmdline").write_bytes(b"/usr/lib/systemd/systemd\0--user\0")
+            (agent / "status").write_text("PPid:\t51\n")
+            self.assertTrue(hk.supervisor(agent, "gpg-agent", ["/usr/bin/gpg-agent", "--supervised"]))
+            (parent / "comm").write_text("bash")
+            self.assertFalse(hk.supervisor(agent, "gpg-agent", ["/usr/bin/gpg-agent", "--supervised"]))
+
+    def test_bun_run_is_not_a_package_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            process = Path(tmp)
+            (process / "fd").mkdir()
+            (process / "comm").write_text("bun")
+            (process / "cmdline").write_bytes(b"/usr/bin/bun\0run\0server.ts\0")
+            self.assertFalse(hk.inspect_process(process)[1])
+            (process / "cmdline").write_bytes(b"/usr/bin/bun\0install\0")
+            self.assertTrue(hk.inspect_process(process)[1])
+
     def test_briefly_opaque_process_is_retried(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -399,6 +422,16 @@ class CacheSafety(unittest.TestCase):
             with patch.object(hk.os, "readlink", side_effect=PermissionError):
                 with self.assertRaisesRegex(RuntimeError, r"own process 61 \(sudo\)"):
                     hk.process_snapshot(root, delay=0)
+
+    def test_first_busy_attempt_eventually_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, load = root / "first", root / "load"
+            first.touch()
+            load.write_text(f"9 {(os.cpu_count() or 1) * 2} 9 1/1 1\n")
+            self.assertIn("CPU busy", hk.due_skip_reason(root / "missing", 20, 0.7, 72, loadavg=load, first_attempt=first))
+            os.utime(first, (time.time() - 73 * 3600,) * 2)
+            self.assertIsNone(hk.due_skip_reason(root / "missing", 20, 0.7, 72, loadavg=load, first_attempt=first))
 
     def test_daily_when_idle_waits_for_interval_and_idle_cpu(self):
         with tempfile.TemporaryDirectory() as tmp:

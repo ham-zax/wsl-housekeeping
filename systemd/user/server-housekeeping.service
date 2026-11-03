@@ -1,0 +1,9 @@
+[Unit]
+Description=Clean idle server artifacts, package caches and temporary files
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/server-housekeeping --apply --server-safe --daily-when-idle --max-load 0.7
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30min
