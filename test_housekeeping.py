@@ -502,6 +502,49 @@ class TempSafety(unittest.TestCase):
                 self.assertEqual(hk.cleanup_tmp(root, 1, 16 * hk.GIB, True), 0)
             self.assertTrue((old / "file").exists())
 
+    def test_stale_read_only_temp_tree_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frozen = root / "frozen"
+            examples = frozen / "examples"
+            examples.mkdir(parents=True)
+            frame = examples / "frame"
+            frame.write_text("fixture")
+            stale = time.time() - 2 * 86400
+            for path in (frame, examples, frozen):
+                os.utime(path, (stale, stale))
+            examples.chmod(0o555)
+            frozen.chmod(0o555)
+
+            with patch.object(hk, "process_snapshot", return_value=(set(), False)), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hk.cleanup_tmp(root, 1, 16 * hk.GIB, False), 1)
+                self.assertEqual(examples.stat().st_mode & 0o777, 0o555)
+                self.assertEqual(hk.cleanup_tmp(root, 1, 16 * hk.GIB, True), 1)
+            self.assertFalse(frozen.exists())
+
+    def test_temp_permission_error_does_not_block_other_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocked = root / "blocked"
+            removable = root / "removable"
+            blocked.mkdir()
+            marker = blocked / "keep"
+            marker.write_bytes(b"x" * 8192)
+            removable.write_text("stale")
+            stale = time.time() - 2 * 86400
+            for path in (marker, blocked, removable):
+                os.utime(path, (stale, stale))
+
+            output = io.StringIO()
+            with patch.object(hk, "process_snapshot", return_value=(set(), False)), patch.object(
+                hk, "remove_tree", side_effect=PermissionError("fixture permission denied")
+            ) as remove_tree, contextlib.redirect_stdout(output):
+                self.assertEqual(hk.cleanup_tmp(root, 1, 16 * hk.GIB, True), 1)
+            remove_tree.assert_called_once_with(blocked)
+            self.assertIn(f"KEEP temp {str(blocked)!r}", output.getvalue())
+            self.assertTrue(marker.exists())
+            self.assertFalse(removable.exists())
+
 
 class HostReport(unittest.TestCase):
     def test_only_wsl_budget_emits_a_threshold_warning(self):

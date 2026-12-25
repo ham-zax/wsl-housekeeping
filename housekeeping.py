@@ -381,6 +381,18 @@ def newest_time(path):
     return tree_usage(path)[1]
 
 
+def remove_tree(path):
+    """Delete a tree this user owns, including read-only directories such as frozen baselines."""
+    if not os.access(path, os.W_OK | os.X_OK):
+        path.chmod(0o700)
+    for root, dirs, _ in os.walk(path, followlinks=False):
+        for name in dirs:
+            entry = Path(root) / name
+            if not entry.is_symlink() and not os.access(entry, os.R_OK | os.W_OK | os.X_OK):
+                entry.chmod(0o700)
+    shutil.rmtree(path)
+
+
 def remove_idle_tree(path, days, apply, ledger, category, label):
     """Remove one idle, unreferenced directory tree; return 1 when selected."""
     if not path.is_dir() or path.is_symlink() or time.time() - newest_time(path) < days * 86400:
@@ -597,7 +609,7 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
                 if mounted or incomplete or time.time() - newest < days * 86400:
                     continue
                 if stat.S_ISDIR(info.st_mode):
-                    shutil.rmtree(path)
+                    remove_tree(path)
                 elif stat.S_ISREG(info.st_mode):
                     path.unlink()
                 removed += 1
@@ -605,6 +617,8 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
                     ledger.record("temp", path, size)
             except FileNotFoundError:
                 continue
+            except PermissionError as error:
+                print(f"KEEP temp {str(path)!r}: {error}")
         print(f"Removed {removed} stale temp entries")
     current, _, _, incomplete = tree_usage(root, best_effort=True) if apply else (before, 0, False, incomplete_before)
     estimate = current if apply else max(0, current - sum(item[0] for item in eligible))
