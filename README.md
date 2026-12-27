@@ -23,8 +23,32 @@ Apply cleanup:
 python3 housekeeping.py --apply
 ```
 
-The default repository roots are `~/repo`, `~/work`, and `~/worktrees`. The script discovers
-Git repositories directly inside those roots, then inspects their registered
+Temporary cleanup protects directories containing live Unix socket paths.
+Codex cleanup retains the selected release per package, the newest other one, and
+any recent or running versions. Server mode preserves the separate `~/.pnpm-store`, which projects may
+still use with an older pnpm.
+
+On a Linux server, `python3 housekeeping.py --server-safe` previews a narrower
+policy. It prunes uv and the standard pnpm store, and applies age and size rules
+to npm and Bun download caches, idle build artifacts, and temporary files.
+It also removes obsolete pnpm store versions and old T3 Code, Codex, Codex Web,
+and VS Code installations after one idle day. Selected, running, recently
+updated, and newest fallback versions are retained. Worktrees and unrelated
+caches are left alone. Add `--apply` to execute.
+Package managers and referenced caches block cleanup. Inaccessible processes
+also stop the run: resolve the inspection problem before scheduling it.
+The server profile does not manage system journals or WSL VHD compaction.
+Install its separate daily timer with `bash install-server.sh`. It checks every
+30 minutes, runs at most once every 20 hours, and waits for a five-minute load
+below 0.7 per CPU. It keeps project parts for seven idle days and `/tmp` for one.
+After 72 hours without success it runs despite load. The
+timer uses the same lock and success stamp as WSL housekeeping. Check it with
+`systemctl --user list-timers server-housekeeping.timer` and inspect its log
+with `journalctl --user -u server-housekeeping.service`. Stop it with
+`systemctl --user disable --now server-housekeeping.timer`.
+
+The default repository roots are `~/repo`, `~/work`, `~/worktrees`, `~/.t3/worktrees`,
+`~/.codex/worktrees`, and `~/.local/state/claive`. The script discovers Git repositories directly inside those roots, then inspects their registered
 worktrees. Specify other roots with repeated `--root` arguments:
 
 ```bash
@@ -33,7 +57,7 @@ python3 housekeeping.py --root ~/projects --root ~/branches
 
 A worktree qualifies only when all of these conditions hold:
 
-- It has been inactive for at least three days. Creation, index, directory, and
+- It has been inactive for at least two days (`--days`). Creation, index, directory, and
   HEAD reflog timestamps contribute to the activity check.
 - It is inside a configured root, is not the primary checkout, and is not locked.
 - It has no staged, unstaged, or untracked files.
@@ -105,8 +129,16 @@ it). An entry containing a Git checkout or bundle is kept. Access times are igno
 Hugging Face models, Playwright, Puppeteer, and Cypress browsers, and x-growth
 browser run profiles are judged per model, browser version, or run. The uv,
 pip, and Yarn caches use the rules above instead. Downloaded Codex app-server
-releases are removed except `current`, the newest other release, and any
-release a live process uses.
+releases are removed after one idle day except `current`, the newest other
+release, and any release a live process uses. The same one-day retention
+(`--obsolete-days 1`) applies to outdated pnpm store format directories under
+`~/.local/share/pnpm/store` and `~/.pnpm-store`, versioned T3 Code runtimes,
+Codex Web installations, and VS Code remote server directories and CLI binaries.
+The active pnpm store is identified by `pnpm store path` and never removed.
+Installations used by launchers in `~/.local/bin` are also protected; the newest
+version is kept as a fallback. User data, T3 projects, VS Code extensions,
+and other application state are outside these cleanup paths. `--skip-caches`
+disables these rules as well as package cache pruning.
 
 Dot relay artifacts under `~/.local/share/dot-relay/artifacts` are pruned one
 ticket at a time after one day without changes (`--relay-days`). The current
