@@ -23,10 +23,18 @@ Apply cleanup:
 python3 housekeeping.py --apply
 ```
 
+Temporary cleanup protects directories containing live Unix socket paths.
+Codex cleanup retains the selected release per package and any recent or running
+versions. Server mode preserves the separate `~/.pnpm-store`, which projects may
+still use with an older pnpm.
+
 On a Linux server, `python3 housekeeping.py --server-safe` previews a narrower
-policy. It prunes uv and the standard pnpm store, and applies age and size rules to npm and Bun download
-caches, idle build artifacts, and temporary files. It leaves the legacy pnpm store,
-releases, worktrees and other caches alone. Add `--apply` to execute.
+policy. It prunes uv and the standard pnpm store, and applies age and size rules
+to npm and Bun download caches, idle build artifacts, and temporary files.
+It also removes obsolete pnpm store versions and old T3 Code, Codex, Codex Web,
+and VS Code installations after one idle day. Selected, running, recently
+updated, and newest fallback versions are retained. Worktrees and unrelated
+caches are left alone. Add `--apply` to execute.
 Package managers and referenced caches block cleanup. Inaccessible processes
 also stop the run: resolve the inspection problem before scheduling it.
 The server profile does not manage system journals or WSL VHD compaction.
@@ -116,8 +124,16 @@ it). Access times are ignored because file indexers read every file daily.
 Hugging Face models, Playwright, Puppeteer, and Cypress browsers, and x-growth
 browser run profiles are judged per model, browser version, or run. The uv,
 pip, and Yarn caches use the rules above instead. Downloaded Codex app-server
-releases are removed except `current`, the newest other release, and any
-release a live process uses.
+releases are removed after one idle day except `current`, the newest other
+release, and any release a live process uses. The same one-day retention
+(`--obsolete-days 1`) applies to outdated pnpm store format directories under
+`~/.local/share/pnpm/store` and `~/.pnpm-store`, versioned T3 Code runtimes,
+Codex Web installations, and VS Code remote server directories and CLI binaries.
+The active pnpm store is identified by `pnpm store path` and never removed.
+Installations used by launchers in `~/.local/bin` are also protected; the newest
+version is kept as a fallback. User data, T3 projects, VS Code extensions,
+and other application state are outside these cleanup paths. `--skip-caches`
+disables these rules as well as package cache pruning.
 
 The script also removes your own `/tmp` entries untouched for at least one day.
 It checks the newest file inside each entry and live process references before

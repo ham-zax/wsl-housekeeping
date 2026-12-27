@@ -423,6 +423,17 @@ class CacheSafety(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, r"own process 61 \(sudo\)"):
                     hk.process_snapshot(root, delay=0)
 
+    def test_zombie_with_inaccessible_file_descriptors_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zombie = root / "61"
+            zombie.mkdir()
+            (zombie / "comm").write_text("python3")
+            (zombie / "cmdline").write_bytes(b"")
+            (zombie / "status").write_text("Name:\tpython3\nState:\tZ (zombie)\n")
+            # There is no fd directory. A zombie has no open descriptors.
+            self.assertEqual(hk.process_snapshot(root, delay=0), (set(), False))
+
     def test_first_busy_attempt_eventually_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -464,7 +475,7 @@ class CacheSafety(unittest.TestCase):
             for name in ["fresh", "uv", "x-growth/browser/run-b"]:
                 self.assertTrue((cache / name).exists(), name)
 
-    def test_codex_releases_keep_current_newest_and_running(self):
+    def test_codex_releases_keep_current_and_running(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             releases = home / ".codex/packages/daemon/releases"
@@ -476,8 +487,115 @@ class CacheSafety(unittest.TestCase):
                 os.utime(releases / name, (stamp, stamp))
             (releases.parent / "current").symlink_to(releases / "3")
             with patch.object(hk, "process_snapshot", return_value=({releases / "1/codex"}, False)), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(hk.cleanup_codex_releases(home, 2, True), 2)
-            self.assertEqual(sorted(path.name for path in releases.iterdir()), ["1", "3", "5"])
+                self.assertEqual(hk.cleanup_codex_releases(home, 2, True), 3)
+            self.assertEqual(sorted(path.name for path in releases.iterdir()), ["1", "3"])
+
+    def test_codex_releases_keep_recent_versions_for_one_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            releases = home / ".codex/packages/daemon/releases"
+            now = time.time()
+            for name, age in [("1", 5), ("2", 4), ("3", 3), ("4", 0.5), ("5", 0.1)]:
+                path = releases / name
+                path.mkdir(parents=True)
+                (path / "binary").write_text("binary")
+                for item in (path / "binary", path):
+                    os.utime(item, (now - age * 86400, now - age * 86400))
+            (releases.parent / "current").symlink_to(releases / "3")
+            with patch.object(hk, "process_snapshot", return_value=(set(), False)), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hk.cleanup_codex_releases(home, 1, True), 2)
+            self.assertEqual(sorted(path.name for path in releases.iterdir()), ["3", "4", "5"])
+
+    def test_obsolete_tool_versions_keep_selected_recent_newest_and_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            now = time.time()
+            t3 = home / ".t3/runtime/versions"
+            for version, age in [("0.1.0", 12), ("0.1.1", 11), ("0.1.2", 10), ("0.1.3", 0.3), ("0.1.4", 0.1)]:
+                path = t3 / version
+                path.mkdir(parents=True)
+                (path / "t3").write_text("binary")
+                # The cleanup clock advances three days below to age real file ctimes.
+                stamp = (now + 3 * 86400 if age < 1 else now) - age * 86400
+                for item in (path / "t3", path):
+                    os.utime(item, (stamp, stamp))
+            (home / ".local/bin").mkdir(parents=True)
+            (home / ".local/bin/t3").symlink_to(t3 / "0.1.0/t3")
+            web = home / ".local/opt/codex-chatgpt-web"
+            for version, age in [("6.1.16", 12), ("6.1.17", 11)]:
+                path = web / version
+                path.mkdir(parents=True)
+                os.utime(path, (now - age * 86400, now - age * 86400))
+            (home / ".local/bin/codex-chatgpt-web").symlink_to(web / "6.1.17/bin/codex-chatgpt-web")
+            server = home / ".vscode-server/cli/servers"
+            old_server, new_server = server / ("Stable-" + "a" * 40), server / ("Stable-" + "b" * 40)
+            for path, age in [(old_server, 10), (new_server, 2)]:
+                path.mkdir(parents=True)
+                os.utime(path, (now - age * 86400, now - age * 86400))
+            code_root = home / ".vscode-server"
+            old_code, running_code, latest_code = (code_root / ("code-" + char * 40) for char in "acb")
+            for path in (old_code, running_code, latest_code):
+                path.write_bytes(b"binary")
+                os.utime(path, (now - 10 * 86400, now - 10 * 86400))
+            outside = home / "important"
+            outside.mkdir()
+            (outside / "keep").write_text("valuable")
+            (server / ("Stable-" + "c" * 40)).symlink_to(outside, target_is_directory=True)
+            running = {t3 / "0.1.1/t3", running_code}
+            # Simulate a run several days later so the CLI binaries' ctime ages too.
+            with patch.object(hk.time, "time", return_value=now + 3 * 86400), patch.object(hk, "process_snapshot", return_value=(running, False)), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hk.cleanup_binary_versions(home, 1, False), 4)
+                self.assertTrue((t3 / "0.1.2").exists())
+                self.assertEqual(hk.cleanup_binary_versions(home, 1, True), 4)
+            self.assertEqual(sorted(path.name for path in t3.iterdir()), ["0.1.0", "0.1.1", "0.1.3", "0.1.4"])
+            self.assertFalse((web / "6.1.16").exists())
+            self.assertTrue((web / "6.1.17").exists())
+            self.assertFalse(old_server.exists())
+            self.assertTrue(new_server.exists())
+            self.assertFalse(old_code.exists())
+            self.assertTrue(running_code.exists())
+            self.assertTrue(latest_code.exists())
+            self.assertTrue((outside / "keep").exists())
+
+    def test_obsolete_pnpm_stores_keep_active_recent_and_busy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            standard = home / ".local/share/pnpm/store"
+            legacy = home / ".pnpm-store"
+            current = standard / "v11"
+            old = [standard / "v9", legacy / "v10"]
+            recent = standard / "v10"
+            running = legacy / "v9"
+            for path in [current, *old, recent, running]:
+                path.mkdir(parents=True)
+                (path / "entry").write_text("data")
+                if path != recent:
+                    stale = time.time() - 10 * 86400
+                    for item in (path / "entry", path):
+                        os.utime(item, (stale, stale))
+            outside = home / "important"
+            outside.mkdir()
+            (legacy / "v8").symlink_to(outside, target_is_directory=True)
+            with patch.object(hk, "tool", return_value=Path("/usr/bin/pnpm")), patch.object(hk, "run", return_value=subprocess.CompletedProcess([], 0, str(current) + "\n", "")), contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(hk, "process_snapshot", return_value=(set(), True)):
+                    self.assertEqual(hk.cleanup_old_pnpm_stores(home, 1, True), 0)
+                with patch.object(hk, "process_snapshot", return_value=({running / "open"}, False)):
+                    self.assertEqual(hk.cleanup_old_pnpm_stores(home, 1, False), 2)
+                    self.assertEqual(hk.cleanup_old_pnpm_stores(home, 1, True), 2)
+            for path in old:
+                self.assertFalse(path.exists())
+            for path in [current, recent, running]:
+                self.assertTrue(path.exists())
+            self.assertTrue((legacy / "v8").is_symlink())
+            self.assertTrue(outside.exists())
+
+    def test_server_safe_invokes_one_day_obsolete_cleanups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with patch.object(hk.Path, "home", return_value=home), patch.object(hk, "cleanup_caches", return_value=0), patch.object(hk, "cleanup_codex_releases", return_value=0) as codex, patch.object(hk, "cleanup_binary_versions", return_value=0) as binaries, patch.object(hk, "cleanup_old_pnpm_stores", return_value=0) as pnpm, patch.object(hk, "host_usage", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hk.main(["--server-safe", "--skip-artifacts", "--skip-tmp"]), 0)
+            for cleanup in (codex, binaries, pnpm):
+                self.assertEqual(cleanup.call_args.args[:3], (home, 1, False))
 
     def test_package_manager_in_progress_preserves_caches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -533,6 +651,24 @@ class TempSafety(unittest.TestCase):
             self.assertTrue(protected.exists())
             self.assertTrue(outside.exists())
             self.assertTrue((temp / "linked").is_symlink())
+
+    def test_live_unix_socket_preserves_old_temp(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "old directory"
+            old.mkdir()
+            path = old / "socket"
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(path))
+                listener.listen()
+                stale = time.time() - 2 * 86400
+                for item in (old, path):
+                    os.utime(item, (stale, stale))
+                with patch.object(hk, "process_snapshot", return_value=(set(), False)), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(hk.cleanup_tmp(root, 1, 16 * hk.GIB, True), 0)
+                self.assertTrue(path.is_socket())
 
     def test_live_reference_preserves_old_temp(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -93,7 +94,13 @@ def supervisor(process, comm, args):
 def inspect_process(process):
     """Return (absolute references, package manager running) for one process, or None if exempt."""
     comm = (process / "comm").read_text().strip()
-    args = (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
+    cmdline = (process / "cmdline").read_bytes()
+    # Zombies cannot execute or hold file descriptors. The kernel may expose
+    # their /proc/<pid>/fd as root-owned, even though the process UID is ours.
+    if not cmdline and any(line.startswith("State:") and line.split()[1] in {"Z", "X"}
+                           for line in (process / "status").read_text().splitlines()):
+        return None
+    args = cmdline.decode(errors="replace").split("\0")
     # systemd --user, its PAM helper and gcr's ssh-agent are deliberately non-dumpable.
     # They supervise services from /; inspect their children separately.
     # Do not treat an opaque application process as this exception.
@@ -434,20 +441,111 @@ def cleanup_idle_cache_dirs(cache, days, apply, ledger=None):
 
 
 def cleanup_codex_releases(home, days, apply, ledger=None):
-    """Codex keeps every downloaded app-server release; keep current plus the newest other.
-
-    Releases are immutable once unpacked, so age is irrelevant; the process snapshot protects running ones."""
+    """Retain the selected Codex release and any recent or running releases."""
     total = 0
     for package in sorted((home / ".codex/packages").glob("*")):
         releases, current = package / "releases", package / "current"
-        if not releases.is_dir() or releases.is_symlink() or not current.is_symlink():
+        if package.is_symlink() or not releases.is_dir() or releases.is_symlink() or not current.is_symlink():
             continue
         live = Path(os.path.realpath(current))
-        if live.parent != releases:
+        if live.parent != releases or not live.is_dir():
             continue
         others = sorted((path for path in releases.iterdir() if path.is_dir() and not path.is_symlink() and path != live), key=lambda path: path.stat().st_mtime, reverse=True)
-        for path in others[1:]:
-            total += remove_idle_tree(path, 0, apply, ledger, "release", "old Codex release")
+        for path in others:
+            if apply and Path(os.path.realpath(current)) != live:
+                break  # An updater changed the selected release during cleanup.
+            total += remove_idle_tree(path, days, apply, ledger, "release", "old Codex release")
+    return total
+
+
+def linked_installations(home, candidates):
+    """Protect installations selected through launchers in ~/.local/bin."""
+    directory = home / ".local/bin"
+    if not directory.is_dir() or directory.is_symlink():
+        return set()
+    selected = set()
+    for launcher in directory.iterdir():
+        if not launcher.is_symlink():
+            continue
+        target = launcher.resolve(strict=False)
+        selected.update(path for path in candidates if inside(target, path))
+    return selected
+
+
+def cleanup_binary_versions(home, days, apply, ledger=None):
+    """Prune old T3, Codex Web and VS Code installs without touching user state."""
+    locations = [
+        (home / ".t3/runtime/versions", r"\d+\.\d+\.\d+(?:[-+.][\w.+-]+)?", "T3 Code"),
+        (home / ".local/opt/codex-chatgpt-web", r"\d+\.\d+\.\d+(?:[-+.][\w.+-]+)?", "Codex Web"),
+        (home / ".vscode-server/cli/servers", r"(?:Stable|Insiders)-[0-9a-f]{40}", "VS Code server"),
+    ]
+    total = 0
+    for root, pattern, label in locations:
+        if not root.is_dir() or root.is_symlink():
+            continue
+        versions = [path for path in root.iterdir() if re.fullmatch(pattern, path.name) and path.is_dir() and not path.is_symlink()]
+        if not versions:
+            continue
+        newest = max(versions, key=lambda path: path.stat().st_mtime)
+        selected = linked_installations(home, versions)
+        for path in sorted(versions):
+            if path == newest or path in selected:
+                continue
+            if apply and path in linked_installations(home, versions):
+                continue
+            total += remove_idle_tree(path, days, apply, ledger, "binary-version", f"old {label} version")
+
+    # The VS Code remote CLI also leaves executable files beside its data dir.
+    root = home / ".vscode-server"
+    if root.is_dir() and not root.is_symlink():
+        binaries = [path for path in root.iterdir() if re.fullmatch(r"code-[0-9a-f]{40}", path.name)
+                    and path.is_file() and not path.is_symlink()]
+        if binaries:
+            newest = max(binaries, key=lambda path: max(path.stat().st_mtime, path.stat().st_ctime))
+            for path in sorted(binaries):
+                if path == newest:
+                    continue
+                info = path.stat()
+                if time.time() - max(info.st_mtime, info.st_ctime) < days * 86400 or active(path, process_snapshot()[0]):
+                    continue
+                size = info.st_blocks * 512
+                print(f"{'REMOVE' if apply else 'WOULD REMOVE'} old VS Code CLI binary {str(path)!r}: {size / GIB:.2f} GiB", flush=True)
+                if apply:
+                    info = path.stat()
+                    if time.time() - max(info.st_mtime, info.st_ctime) < days * 86400 or active(path, process_snapshot()[0]):
+                        continue
+                    path.unlink()
+                    if ledger:
+                        ledger.record("binary-version", path, size)
+                total += 1
+    return total
+
+
+def cleanup_old_pnpm_stores(home, days, apply, ledger=None, server_safe=False):
+    """Delete outdated pnpm store format directories, keeping pnpm's active store."""
+    executable = tool("pnpm", home)
+    if executable is None:
+        return 0
+    result = run([str(executable), "store", "path"], cwd=home)
+    if result.returncode or not result.stdout.strip().startswith("/"):
+        print("KEEP pnpm stores: cannot determine the currently selected store")
+        return 0
+    current = Path(result.stdout.strip()).resolve(strict=False)
+    total = 0
+    roots = [home / ".local/share/pnpm/store"]
+    if not server_safe:
+        roots.append(home / ".pnpm-store")
+    for root in roots:
+        if not root.is_dir() or root.is_symlink():
+            continue
+        for path in sorted(root.iterdir()):
+            if not re.fullmatch(r"v\d+", path.name) or not path.is_dir() or path.is_symlink() or inside(current, path):
+                continue
+            snapshot, package_busy = process_snapshot()
+            if package_busy or active(path, snapshot):
+                print(f"KEEP old pnpm store {str(path)!r}: package manager or store in use")
+                continue
+            total += remove_idle_tree(path, days, apply, ledger, "pnpm-store", "obsolete pnpm store")
     return total
 
 
@@ -563,6 +661,16 @@ def temp_entries(root, uid):
             yield path
 
 
+def live_unix_socket_ancestors():
+    # /proc/<pid>/fd exposes sockets as inode IDs, not filesystem paths.
+    paths = set()
+    for line in Path("/proc/net/unix").read_text(errors="surrogateescape").splitlines():
+        fields = line.split(None, 7)
+        if len(fields) == 8 and fields[7].startswith("/"):
+            paths.add(Path(fields[7]))
+    return referenced_ancestors(paths)
+
+
 def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
     if not root.is_dir() or root.is_symlink():
         print(f"KEEP temp {str(root)!r}: unavailable or linked")
@@ -570,7 +678,7 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
     before, _, _, incomplete_before = tree_usage(root, best_effort=True)
     now = time.time()
     snapshot, _ = process_snapshot()
-    referenced = referenced_ancestors(snapshot)
+    referenced = referenced_ancestors(snapshot) | live_unix_socket_ancestors()
     eligible = []
     for path in temp_entries(root, os.getuid()):
         try:
@@ -604,7 +712,7 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
                 checked_at = time.monotonic()
             try:
                 info = path.lstat()
-                if (info.st_dev, info.st_ino) != (device, inode) or path.is_symlink() or path.parent.is_symlink() or path in referenced:
+                if (info.st_dev, info.st_ino) != (device, inode) or path.is_symlink() or path.parent.is_symlink() or path in referenced or path in live_unix_socket_ancestors():
                     continue
                 _, newest, mounted, incomplete = tree_usage(path)
                 if mounted or incomplete or time.time() - newest < days * 86400:
@@ -791,6 +899,7 @@ def main(argv=None):
     parser.add_argument("--rust-cache-days", type=int, default=2, help="minimum incremental compiler cache inactivity (default: 2)")
     parser.add_argument("--rust-target-max-gib", type=int, default=5, help="prune idle incremental caches when a Rust target exceeds this size (default: 5)")
     parser.add_argument("--cache-days", type=int, default=2, help="keep download caches updated within this many days (default: 2)")
+    parser.add_argument("--obsolete-days", type=int, default=1, help="minimum unused version/store age for pnpm, T3, Codex and VS Code (default: 1)")
     parser.add_argument("--cache-max-gib", type=int, default=2, help="clean a package download cache above this size even when recently updated (default: 2)")
     parser.add_argument("--tmp-days", type=int, default=1, help="minimum temp inactivity in days (default: 1)")
     parser.add_argument("--tmp-max-gib", type=int, default=16, help="warn when /tmp stays above this size after safe cleanup (default: 16)")
@@ -802,13 +911,13 @@ def main(argv=None):
     parser.add_argument("--skip-tmp", action="store_true")
     parser.add_argument("--skip-idle-caches", action="store_true")
     parser.add_argument("--skip-archive", action="store_true", help="never remove worktrees that hold local work")
-    parser.add_argument("--server-safe", action="store_true", help="server policy: idle artifacts, temporary files, and selected package caches")
+    parser.add_argument("--server-safe", action="store_true", help="server policy: idle artifacts, temp files, selected caches and obsolete tool versions")
     parser.add_argument("--daily-when-idle", action="store_true", help="for the timer: run only if the last successful --apply is 20+ hours old and the CPU is idle")
     parser.add_argument("--max-load", type=float, default=0.25, help="with --daily-when-idle, maximum 5-minute load average per CPU (default: 0.25)")
     args = parser.parse_args(argv)
     if args.server_safe:
         args.skip_worktrees = args.skip_idle_caches = True
-    if min(args.days, args.artifact_days, args.rust_cache_days, args.rust_target_max_gib, args.cache_days, args.tmp_days, args.cache_max_gib, args.tmp_max_gib, args.vhd_budget_gib, args.archive_days, args.archive_max_gib, args.idle_cache_days) < 1:
+    if min(args.days, args.artifact_days, args.rust_cache_days, args.rust_target_max_gib, args.cache_days, args.obsolete_days, args.tmp_days, args.cache_max_gib, args.tmp_max_gib, args.vhd_budget_gib, args.archive_days, args.archive_max_gib, args.idle_cache_days) < 1:
         parser.error("age and size limits must be at least one")
     if os.geteuid() == 0:
         parser.error("run as your normal WSL user, not root")
@@ -833,8 +942,8 @@ def main(argv=None):
         ledger = DeletionLedger(state) if args.apply else None
         try:
             if args.server_safe:
-                print("Server-safe mode: idle artifacts, temporary files, uv and pnpm prune, and eligible npm and Bun download caches", flush=True)
-            print(f"Mode: {'APPLY' if args.apply else 'DRY RUN'}; worktrees: {args.days}+ days; artifacts: {args.artifact_days}+ days; Rust incremental: {args.rust_cache_days}+ days in targets over {args.rust_target_max_gib} GiB; caches: {args.cache_days}+ days or over {args.cache_max_gib} GiB; idle caches: {args.idle_cache_days}+ days; archive worktrees with local work: {'off' if args.skip_archive else f'{args.archive_days}+ days'}; temp: {args.tmp_days}+ days", flush=True)
+                print("Server-safe mode: idle artifacts, temporary files, uv and pnpm prune, eligible npm and Bun caches, and obsolete tool versions", flush=True)
+            print(f"Mode: {'APPLY' if args.apply else 'DRY RUN'}; worktrees: {args.days}+ days; artifacts: {args.artifact_days}+ days; Rust incremental: {args.rust_cache_days}+ days in targets over {args.rust_target_max_gib} GiB; caches: {args.cache_days}+ days or over {args.cache_max_gib} GiB; obsolete versions: {args.obsolete_days}+ days; idle caches: {args.idle_cache_days}+ days; archive worktrees with local work: {'off' if args.skip_archive else f'{args.archive_days}+ days'}; temp: {args.tmp_days}+ days", flush=True)
             host_before = host_usage(home)
             print_host_usage("Before:", host_before, args.vhd_budget_gib * GIB)
             before = shutil.disk_usage(home).free
@@ -842,8 +951,10 @@ def main(argv=None):
             trees = 0 if args.skip_worktrees else cleanup_worktrees(roots, args.days, args.apply, ledger, archive, state / "worktree-archives", args.archive_max_gib * GIB)
             artifacts = 0 if args.skip_artifacts else cleanup_idle_artifacts(roots, args.artifact_days, args.apply, ledger, args.rust_cache_days, args.rust_target_max_gib * GIB)
             caches = 0 if args.skip_caches else cleanup_caches(home, args.cache_days, args.apply, args.cache_max_gib * GIB, ledger, args.server_safe)
-            if not args.skip_caches and not args.server_safe:
-                caches += cleanup_codex_releases(home, args.cache_days, args.apply, ledger)
+            if not args.skip_caches:
+                caches += cleanup_codex_releases(home, args.obsolete_days, args.apply, ledger)
+                caches += cleanup_binary_versions(home, args.obsolete_days, args.apply, ledger)
+                caches += cleanup_old_pnpm_stores(home, args.obsolete_days, args.apply, ledger, args.server_safe)
             if not args.skip_idle_caches:
                 caches += cleanup_idle_cache_dirs(Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache"))), args.idle_cache_days, args.apply, ledger)
             temp = 0 if args.skip_tmp else cleanup_tmp(Path("/tmp"), args.tmp_days, args.tmp_max_gib * GIB, args.apply, ledger)
