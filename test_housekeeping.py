@@ -167,6 +167,44 @@ class WorktreeSafety(unittest.TestCase):
         self.assertFalse(artifact.exists())
         self.assertTrue((self.repo / "tracked").exists())
 
+    def test_project_an_installed_tool_runs_from_keeps_its_parts(self):
+        (self.repo / "package-lock.json").write_text("{}")
+        self.command("git", "-C", str(self.repo), "add", "package-lock.json")
+        self.command("git", "-C", str(self.repo), "commit", "-qm", "lock")
+        artifact = self.repo / "node_modules/package"
+        artifact.parent.mkdir()
+        artifact.write_text("downloaded")
+        old = time.time() - 15 * 86400
+        for path in [artifact, artifact.parent, self.repo / "tracked", self.repo / ".gitignore",
+                     self.repo / "package-lock.json", self.repo, self.repo / ".git/index", self.repo / ".git/logs/HEAD"]:
+            os.utime(path, (old, old))
+        home = self.root / "home"
+        command, unit = home / ".local/bin/tool", home / ".config/systemd/user/tool.service"
+        command.parent.mkdir(parents=True)
+        unit.parent.mkdir(parents=True)
+        (home / "project").symlink_to(self.repo)
+        with patch.object(hk, "process_snapshot", return_value=(set(), False)), contextlib.redirect_stdout(io.StringIO()):
+            def selected():
+                return hk.cleanup_idle_artifacts([self.root], 14, False, installed=hk.installed_tool_paths(home))
+            self.assertEqual(selected(), 1)
+            command.symlink_to(self.repo / "bin/tool")
+            self.assertEqual(selected(), 0)
+            command.unlink()
+            command.write_text('#!/bin/sh\nexec "$HOME/project/bin/tool" "$@"\n')
+            self.assertEqual(selected(), 0)
+            command.unlink()
+            unit.write_text("[Service]\nExecStart=%h/project/bin/tool\n")
+            self.assertEqual(selected(), 0)
+            unit.write_text(f"[Service]\nExecStart={self.repo}-other/bin/tool\n")
+            self.assertEqual(selected(), 1)
+
+    def test_worktree_an_installed_tool_runs_from_is_kept(self):
+        path = self.tree()
+        self.age(path)
+        with patch.object(hk, "process_snapshot", return_value=(set(), False)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hk.cleanup_worktrees([self.root], 3, False, installed={path / "bin/tool"}), 0)
+            self.assertEqual(hk.cleanup_worktrees([self.root], 3, False), 1)
+
     def test_artifact_without_lockfile_is_preserved(self):
         artifact = self.repo / "node_modules/package"
         artifact.parent.mkdir()

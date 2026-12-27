@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -278,7 +279,7 @@ def archive_worktree(repo, path, head, archive_root, max_bytes):
     return target
 
 
-def cleanup_worktrees(roots, days, apply, ledger=None, archive_days=None, archive_root=None, archive_max_bytes=GIB):
+def cleanup_worktrees(roots, days, apply, ledger=None, archive_days=None, archive_root=None, archive_max_bytes=GIB, installed=()):
     total = 0
     for discovered, common in repositories(roots):
         entries = worktrees(discovered)
@@ -286,6 +287,9 @@ def cleanup_worktrees(roots, days, apply, ledger=None, archive_days=None, archiv
         missing = []
         for entry in entries[1:]:
             path = Path(entry["worktree"])
+            if any(inside(ref, path) for ref in installed):
+                print(f"KEEP worktree {str(path)!r}: an installed command or service runs from it")
+                continue
             reason = eligible(primary, common, entry, roots, days, time.time())
             if reason in ARCHIVABLE and archive_days and path.is_dir() and archive_root is not None:
                 admin = admin_directory(common, path)
@@ -463,6 +467,25 @@ def idle_checkout(path, days, now):
     return True
 
 
+def installed_tool_paths(home):
+    """Paths that commands in ~/.local/bin and systemd user services run from.
+
+    An installed tool needs its .venv or node_modules however long its checkout sits idle."""
+    paths, files = set(), []
+    commands = home / ".local/bin"
+    for entry in commands.iterdir() if commands.is_dir() else ():
+        if entry.is_symlink():
+            paths.add(entry.resolve())
+        elif entry.is_file() and entry.stat().st_size <= 256 * 1024:
+            files.append(entry)
+    units = home / ".config/systemd/user"
+    files += [path for pattern in ("*.service", "*.service.d/*.conf") for path in units.glob(pattern) if path.is_file()]
+    prefix = re.compile(rf"(?:{re.escape(str(home))}|\$HOME|\$\{{HOME\}}|~|%h)/([^\s\"'`:;,()<>|&]+)")
+    for path in files:
+        paths |= {(home / found).resolve() for found in prefix.findall(path.read_text(errors="replace"))}
+    return paths
+
+
 def artifact_candidates(path, depth=3):
     """Yield known build/dependency directories next to a manifest that can recreate them."""
     for name in ARTIFACT_NAMES:
@@ -510,7 +533,7 @@ def cleanup_incremental(target, days, apply, ledger=None):
     return total
 
 
-def cleanup_idle_artifacts(roots, days, apply, ledger=None, rust_days=2, rust_max_bytes=5 * GIB):
+def cleanup_idle_artifacts(roots, days, apply, ledger=None, rust_days=2, rust_max_bytes=5 * GIB, installed=()):
     total = 0
     now = time.time()
     for discovered, _ in repositories(roots):
@@ -518,7 +541,7 @@ def cleanup_idle_artifacts(roots, days, apply, ledger=None, rust_days=2, rust_ma
             path = Path(entry["worktree"])
             if "locked" in entry or "bare" in entry or not path.is_dir() or path.is_symlink() or not any(inside(path, root) for root in roots):
                 continue
-            idle = idle_checkout(path, days, now)
+            idle = idle_checkout(path, days, now) and not any(inside(ref, path) for ref in installed)
             snapshot, _ = process_snapshot()
             if active(path, snapshot):
                 continue
@@ -827,8 +850,9 @@ def main(argv=None):
             print_host_usage("Before:", host_before, args.vhd_budget_gib * GIB)
             before = shutil.disk_usage(home).free
             archive = None if args.skip_archive else args.archive_days
-            trees = 0 if args.skip_worktrees else cleanup_worktrees(roots, args.days, args.apply, ledger, archive, state / "worktree-archives", args.archive_max_gib * GIB)
-            artifacts = 0 if args.skip_artifacts else cleanup_idle_artifacts(roots, args.artifact_days, args.apply, ledger, args.rust_cache_days, args.rust_target_max_gib * GIB)
+            installed = installed_tool_paths(home)
+            trees = 0 if args.skip_worktrees else cleanup_worktrees(roots, args.days, args.apply, ledger, archive, state / "worktree-archives", args.archive_max_gib * GIB, installed)
+            artifacts = 0 if args.skip_artifacts else cleanup_idle_artifacts(roots, args.artifact_days, args.apply, ledger, args.rust_cache_days, args.rust_target_max_gib * GIB, installed)
             caches = 0 if args.skip_caches else cleanup_caches(home, args.cache_days, args.apply, args.cache_max_gib * GIB, ledger)
             if not args.skip_caches:
                 caches += cleanup_codex_releases(home, args.cache_days, args.apply, ledger)

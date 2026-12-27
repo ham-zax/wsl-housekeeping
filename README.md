@@ -81,6 +81,10 @@ artifact's newest file, and live process references. This applies to primary
 checkouts and unmerged worktrees; it keeps their source files, commits, and
 branches. `--skip-artifacts` disables this rule.
 
+A checkout that an installed tool runs from keeps these directories, however long it
+sits idle. That means any project a command in `~/.local/bin` or a systemd user
+service points to. A linked worktree used this way is kept whole.
+
 Rust targets above 5 GiB get a separate rule: incremental compiler caches idle
 for two days can be removed even when the checkout has source edits. Compiled
 binaries are kept. The target must be ignored by Git, contain no tracked files,
