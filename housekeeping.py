@@ -2,7 +2,9 @@
 """Conservative WSL disk housekeeping. No third-party dependencies."""
 
 import argparse
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,7 @@ import tarfile
 import time
 
 
-PACKAGE_PROCESSES = {"uv", "uvx", "pip", "pip3", "npm", "pnpm", "yarn", "bun", "cargo", "rustc"}
+PACKAGE_PROCESSES = {"uv", "uvx", "pip", "pip3", "npm", "pnpm", "yarn", "bun", "cargo", "rustc", "go", "zig"}
 GENERATED_PARTS = {"node_modules", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache", ".import_linter_cache"}
 GENERATED_DIRS = {"engine/target", "dist", "web/dist", "ui/dist", "packages/cli/dist", "packages/core/dist", "packages/mcp/dist"}
 GIB = 2**30
@@ -33,6 +35,20 @@ ARCHIVABLE = ("uncommitted or untracked files", "local data or non-disposable ig
 GRANULAR_CACHES = {"huggingface": "hub/*", "ms-playwright": "*", "puppeteer": "*/*", "Cypress": "*", "x-growth": "browser/run-*"}
 # Caches cleaned by their own tool rule in cleanup_caches.
 TOOL_CACHES = {"uv", "pip", "yarn"}
+# Compiler caches that rebuild themselves: dropped when idle or above this size.
+COMPILER_CACHES = {"go-build": GIB, "zig": GIB}
+# Windows C: free space (GiB) below which cleanup tightens, with the /tmp idle hours used there.
+PRESSURE = ((15, "critical", 3), (40, "low", 6))
+# Names only throwaway browser profiles use; one idle hour is enough. Add your own in DISPOSABLE_FILE.
+DISPOSABLE_TMP = re.compile(
+    r"\.?(com\.google\.Chrome|org\.chromium\.Chromium)\.\w+"
+    r"|(playwright|puppeteer)[-_].+"
+    r"|\w+-studio-chrome-\w+")
+DISPOSABLE_FILE = ".config/wsl-housekeeping/disposable-tmp"
+KEEP_MARKER = ".housekeeping-keep"
+KEEP_MARKER_DAYS = 7
+CLAUDE_SCRATCH_MIN = 50 * 2**20
+RELAY_VIDEO_MAX = 25 * 2**20
 PROTECTED_TMP_PREFIXES = ("tmux-", "ssh-", "systemd-private-", "snap-private-tmp", ".X11-unix", ".ICE-unix", ".font-unix", ".Test-unix")
 
 
@@ -82,8 +98,24 @@ def supervisor(process, comm, args):
     return False
 
 
+def process_state(process):
+    """Return the single-letter Linux process state from /proc/<pid>/status, or None."""
+    try:
+        for line in (process / "status").read_text().splitlines():
+            if line.startswith("State:"):
+                parts = line.split()
+                return parts[1] if len(parts) > 1 else None
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return None
+    return None
+
+
 def inspect_process(process):
     """Return (absolute references, package manager running) for one process, or None if exempt."""
+    # Zombie (Z) and dead (X) processes hold no working directory or open files,
+    # and Linux restricts /proc/<pid>/{cwd,exe,fd} for them.
+    if process_state(process) in {"Z", "X"}:
+        return None
     comm = (process / "comm").read_text().strip()
     args = (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
     # systemd --user, its PAM helper and gcr's ssh-agent are deliberately non-dumpable.
@@ -91,9 +123,10 @@ def inspect_process(process):
     # Do not treat an opaque application process as this exception.
     if supervisor(process, comm, args):
         return None
-    package_busy = comm in PACKAGE_PROCESSES or any(
-        Path(arg).name in {"npm-cli.js", "pnpm.cjs", "yarn.js", "pip", "pip3"} for arg in args
-    )
+    # Record which package manager runs: a long-lived `uv run` server must not protect the pnpm store.
+    names = {comm, *(Path(arg).name for arg in args if Path(arg).name in {"npm-cli.js", "pnpm.cjs", "yarn.js", "pip", "pip3"})}
+    packages = {re.sub(r"(-cli)?\.c?js$", "", name) for name in names if name in PACKAGE_PROCESSES or name.endswith("js")}
+    packages = {{"uvx": "uv", "pip3": "pip", "rustc": "cargo"}.get(name, name) for name in packages & (PACKAGE_PROCESSES | {"npm", "pnpm", "yarn"})}
     refs = [arg for arg in args if arg.startswith("/")]
     for entry in [process / "cwd", process / "exe", *(process / "fd").iterdir()]:
         try:
@@ -103,12 +136,28 @@ def inspect_process(process):
         except PermissionError:
             if process.stat().st_uid == os.getuid():
                 raise
-    return {Path(ref) for ref in refs if ref.startswith("/")}, package_busy
+    return {Path(ref) for ref in refs if ref.startswith("/")}, packages
+
+
+def package_busy(name, busy):
+    """True when this package manager runs; a plain True means any of them."""
+    return busy is True or bool(busy) and name in busy
+
+
+def bound_sockets(proc_root=Path("/proc")):
+    """Paths of bound Unix sockets. A process shows only socket:[inode] in its fds, so a
+    server idle in a temp directory is invisible to the per-process inspection."""
+    try:
+        lines = (proc_root / "net" / "unix").read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return set()
+    fields = (line.split(maxsplit=7) for line in lines[1:])
+    return {Path(row[7]) for row in fields if len(row) == 8 and row[7].startswith("/")}
 
 
 def process_snapshot(proc_root=Path("/proc"), attempts=3, delay=0.5):
     """Keep paths referenced by live processes, including open file descriptors."""
-    paths, package_busy = set(), False
+    paths, packages = set(), set()
     for process in proc_root.iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
@@ -118,7 +167,7 @@ def process_snapshot(proc_root=Path("/proc"), attempts=3, delay=0.5):
                 result = inspect_process(process)
                 if result is not None:
                     paths |= result[0]
-                    package_busy |= result[1]
+                    packages |= result[1]
                 break
             except FileNotFoundError:
                 break  # Process exited during the snapshot.
@@ -136,7 +185,7 @@ def process_snapshot(proc_root=Path("/proc"), attempts=3, delay=0.5):
                         name = "?"
                     raise RuntimeError(f"Cannot inspect own process {process.name} ({name}); refusing cleanup")
                 time.sleep(delay)
-    return paths, package_busy
+    return paths | bound_sockets(proc_root), packages or False
 
 
 def active(path, snapshot):
@@ -397,7 +446,7 @@ def remove_tree(path):
     shutil.rmtree(path)
 
 
-def remove_idle_tree(path, days, apply, ledger, category, label):
+def remove_idle_tree(path, days, apply, ledger, category, label, before_remove=None):
     """Remove one idle, unreferenced directory tree; return 1 when selected."""
     if not path.is_dir() or path.is_symlink() or time.time() - newest_time(path) < days * 86400:
         return 0
@@ -408,7 +457,9 @@ def remove_idle_tree(path, days, apply, ledger, category, label):
     if apply:
         if time.time() - newest_time(path) < days * 86400 or active(path, process_snapshot()[0]):
             return 0
-        shutil.rmtree(path)
+        if before_remove:
+            before_remove(path)
+        remove_tree(path)
         if ledger:
             ledger.record(category, path, size)
     return 1
@@ -428,6 +479,10 @@ def cleanup_idle_cache_dirs(cache, days, apply, ledger=None):
         targets = sorted(child.glob(pattern)) if pattern else [child]
         for path in targets:
             if any(parent.is_symlink() for parent in (path, *path.parents) if inside(parent, child)):
+                continue
+            # Someone parked source here: a checkout or bundle can hold work saved nowhere else.
+            if (path / ".git").exists() or any(path.glob("*.bundle")):
+                print(f"KEEP idle cache {str(path)!r}: contains a Git checkout or bundle")
                 continue
             try:
                 total += remove_idle_tree(path, days, apply, ledger, "idle-cache", "idle cache")
@@ -451,6 +506,280 @@ def cleanup_codex_releases(home, days, apply, ledger=None):
         others = sorted((path for path in releases.iterdir() if path.is_dir() and not path.is_symlink() and path != live), key=lambda path: path.stat().st_mtime, reverse=True)
         for path in others[1:]:
             total += remove_idle_tree(path, 0, apply, ledger, "release", "old Codex release")
+    return total
+
+
+def cleanup_old_versions(home, apply, ledger=None):
+    """Keep the newest version (plus any live-referenced version) for self-updating WSL tools."""
+    targets = [
+        (home / ".antigravity-server/bin", "*", "old Antigravity server"),
+        (home / ".antigravity-server/cli/servers", "Stable-*", "old Antigravity CLI server"),
+        (home / ".vscode-server/bin", "*", "old VS Code server"),
+        (home / ".vscode-server/cli/servers", "Stable-*", "old VS Code CLI server"),
+        (home / ".t3/wsl-runtime", "sha256-*", "old T3 WSL runtime"),
+    ]
+    total = 0
+    for parent, pattern, label in targets:
+        if not parent.is_dir() or parent.is_symlink():
+            continue
+        versions = sorted(
+            (p for p in parent.glob(pattern) if p.is_dir() and not p.is_symlink()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for path in versions[1:]:
+            total += remove_idle_tree(path, 0, apply, ledger, "version", label)
+    t3_runtime = home / ".t3/wsl-runtime"
+    if t3_runtime.is_dir() and not t3_runtime.is_symlink():
+        now = time.time()
+        live_names = {p.name for p in t3_runtime.glob("sha256-*") if p.is_dir()}
+        for lock_file in sorted(t3_runtime.glob(".sha256-*.install.lock")):
+            if lock_file.is_symlink() or not lock_file.is_file():
+                continue
+            runtime_name = lock_file.name.removeprefix(".").removesuffix(".install.lock")
+            if runtime_name in live_names or now - lock_file.stat().st_mtime < 2 * 86400:
+                continue
+            if apply:
+                lock_file.unlink(missing_ok=True)
+            total += 1
+    return total
+
+
+def cleanup_claive_sessions(home, days, apply, ledger=None):
+    """Prune settled Claive session directories older than `days` that have no worktree or live process."""
+    claive_root = Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state"))) / "claive"
+    if not claive_root.is_dir() or claive_root.is_symlink():
+        return 0
+    active_statuses = {"starting", "running", "cancelling", "idle"}
+    total = 0
+    for path in sorted(claive_root.iterdir()):
+        if not path.is_dir() or path.is_symlink() or not re.fullmatch(r"[0-9a-f]{12}", path.name):
+            continue
+        if (path / "worktree").exists():
+            continue
+        state_file = path / "state.json"
+        if state_file.is_file() and not state_file.is_symlink():
+            try:
+                state_data = json.loads(state_file.read_text(encoding="utf-8"))
+                if state_data.get("status") in active_statuses or state_data.get("retained_worktree"):
+                    continue
+            except (OSError, ValueError):
+                pass
+        try:
+            total += remove_idle_tree(path, days, apply, ledger, "claive-session", "old Claive session")
+        except (FileNotFoundError, PermissionError) as error:
+            print(f"KEEP Claive session {str(path)!r}: {error}")
+    return total
+
+
+def open_relay_tickets(state):
+    """Return the current ticket of every unretired Dot relay route, or None if any route is unreadable."""
+    tickets = set()
+    if not state.is_dir():
+        return None
+    for path in state.glob("*.json"):
+        if not re.fullmatch(r"[A-Z][A-Z0-9]{1,11}\.json", path.name):
+            continue
+        try:
+            route = json.loads(path.read_text(encoding="utf-8"))
+            if not route.get("retired") or route.get("active") or route.get("pending"):
+                if route.get("ticket"):
+                    tickets.add(route["ticket"])
+        except (OSError, ValueError, AttributeError):
+            return None
+    return tickets
+
+
+def cleanup_relay_artifacts(home, days, apply, ledger=None, report_days=30):
+    """Prune idle Dot relay tickets one by one, keeping an archive of their reports, patches and films.
+
+    Layout: artifacts/<profile>/<project>/<agent>/<ticket>. Age is judged per ticket, so a
+    recent assignment never keeps an agent's older ones. Each open route's ticket is kept.
+    """
+    root = home / ".local/share/dot-relay/artifacts"
+    if not root.is_dir() or root.is_symlink():
+        return 0
+    state_home = Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state")))
+    protected = open_relay_tickets(state_home / "dot-relay")
+    if protected is None:
+        print("KEEP Dot relay artifacts: route state is missing or unreadable")
+        return 0
+    archives = state_home / "wsl-housekeeping/relay-reports"
+
+    def archive_reports(ticket):
+        reports = []
+        for folder, dirs, files in os.walk(ticket, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in {"node_modules", ".venv"}]
+            reports += [Path(folder) / name for name in files if name.endswith((".md", ".patch", ".diff", ".mp4"))]
+        reports = [path for path in reports if path.is_file() and not path.is_symlink()
+                   and (path.suffix != ".mp4" or path.stat().st_size <= RELAY_VIDEO_MAX)]
+        if not reports:
+            return
+        archives.mkdir(parents=True, exist_ok=True, mode=0o700)
+        name = "--".join(ticket.relative_to(root).parts)
+        target = archives / f"{time.strftime('%Y%m%dT%H%M%S')}--{name}.tar.gz"
+        partial = target.with_suffix(".partial")
+        with tarfile.open(partial, "w:gz") as bundle:
+            for path in sorted(reports):
+                bundle.add(path, arcname=str(path.relative_to(root)), recursive=False)
+        partial.chmod(0o600)
+        partial.replace(target)
+
+    total = 0
+    for ticket in sorted(root.glob("*/*/*/*")):
+        if ticket.name in protected or any(p.is_symlink() for p in (ticket, *list(ticket.parents)[:3])):
+            continue
+        try:
+            total += remove_idle_tree(ticket, days, apply, ledger, "relay-artifact", "idle Dot relay ticket", archive_reports)
+        except (FileNotFoundError, PermissionError) as error:
+            print(f"KEEP Dot relay ticket {str(ticket)!r}: {error}")
+    if apply and archives.is_dir() and not archives.is_symlink():
+        for path in archives.glob("*.tar.gz"):
+            if time.time() - path.lstat().st_mtime > report_days * 86400:
+                path.unlink(missing_ok=True)
+    return total
+
+
+def remove_idle_file(path, days, apply, ledger, category, label):
+    """Remove one idle, unreferenced regular file; return 1 when selected."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or time.time() - info.st_mtime < days * 86400:
+        return 0
+    if active(path, process_snapshot()[0]):
+        return 0
+    size = info.st_blocks * 512
+    print(f"{'REMOVE' if apply else 'WOULD REMOVE'} {label} {str(path)!r}: {size / GIB:.2f} GiB", flush=True)
+    if apply:
+        path.unlink(missing_ok=True)
+        if ledger:
+            ledger.record(category, path, size)
+    return 1
+
+
+def cleanup_superseded_builds(home, apply, ledger=None):
+    """Keep the newest builds of locally built or self-updating tools; drop older ones after a day.
+
+    A command on PATH may point at any version, so link targets are always kept."""
+    build = home / ".local/share/aistudio2api-build"
+    file_rules = [
+        (build, "aistudio2api.v*", 2, "old AIStudio2API build"),
+        (home / ".local/share/claude/versions", "*", 2, "old Claude Code version"),
+        (home / ".local/bin", "muse-bin-*", 1, "old Muse version"),
+        (home / ".local/bin", "agy.*.old", 0, "replaced Antigravity binary"),
+    ]
+    # Each installed copy keeps its own newest backup.
+    for install in sorted((home / "repo/aistudio2api").glob("aistudio2api-v*")):
+        file_rules.append((install, "aistudio2api.bak-*", 1, "old AIStudio2API backup"))
+    linked = {Path(os.path.realpath(entry)) for entry in (home / ".local/bin").glob("*") if entry.is_symlink()}
+    total = 0
+    for parent, pattern, keep, label in file_rules:
+        if not parent.is_dir() or parent.is_symlink():
+            continue
+        files = sorted((path for path in parent.glob(pattern) if path.is_file() and not path.is_symlink()), key=lambda path: path.stat().st_mtime, reverse=True)
+        for path in files[keep:]:
+            if path not in linked:
+                total += remove_idle_file(path, 1, apply, ledger, "version", label)
+    if build.is_dir() and not build.is_symlink():
+        engines = sorted((path for path in build.glob("spidermonkey*aistudio2api.*") if path.is_dir() and not path.is_symlink()), key=lambda path: path.stat().st_mtime, reverse=True)
+        for path in engines[1:]:
+            total += remove_idle_tree(path, 1, apply, ledger, "version", "old AIStudio2API engine")
+        for path in sorted(build.glob("source-*/web/node_modules")):
+            total += remove_idle_tree(path, 1, apply, ledger, "artifact", "AIStudio2API build packages")
+    return total
+
+
+def cleanup_agent_leftovers(home, apply, ledger=None):
+    """Drop rotated or idle T3 logs and abandoned Codex plugin clones."""
+    total = freed = 0
+    logs = home / ".t3/userdata/logs"
+    if logs.is_dir() and not logs.is_symlink():
+        snapshot, _ = process_snapshot()
+        for path in sorted(logs.rglob("*")):
+            info = path.lstat()
+            limit = 2 if re.search(r"\.(log|ndjson)\.\d+$", path.name) else 7
+            if not stat.S_ISREG(info.st_mode) or not re.search(r"\.(log|ndjson)(\.\d+)?$", path.name):
+                continue
+            if time.time() - info.st_mtime < limit * 86400 or path in snapshot:
+                continue
+            size = info.st_blocks * 512
+            if apply:
+                path.unlink(missing_ok=True)
+                if ledger:
+                    ledger.record("log", path, size)
+            total += 1
+            freed += size
+        if total:
+            print(f"{'REMOVED' if apply else 'WOULD REMOVE'} {total} old T3 logs: {freed / GIB:.2f} GiB")
+    scratch = home / ".codex/.tmp"
+    if scratch.is_dir() and not scratch.is_symlink():
+        clones = 0
+        for path in sorted([*scratch.glob("git-??????"), *scratch.glob("plugins-clone-*"), *scratch.glob("marketplaces/marketplace-backup-??????")]):
+            with contextlib.redirect_stdout(io.StringIO()):
+                clones += remove_idle_tree(path, 1, apply, ledger, "codex-clone", "abandoned Codex clone")
+        if clones:
+            print(f"{'REMOVED' if apply else 'WOULD REMOVE'} {clones} abandoned Codex plugin clones")
+        total += clones
+    return total
+
+
+def cleanup_compiler_caches(cache, days, apply, ledger=None):
+    """Drop Go and Zig build caches when idle or oversized; both tools recreate them."""
+    total = 0
+    for name, limit in COMPILER_CACHES.items():
+        path = cache / name
+        if not path.is_dir() or path.is_symlink():
+            continue
+        size, newest, mounted, incomplete = tree_usage(path, best_effort=True)
+        if mounted or incomplete or (size <= limit and time.time() - newest < days * 86400):
+            continue
+        snapshot, busy = process_snapshot()
+        if package_busy(name.split("-")[0], busy) or active(path, snapshot):
+            continue
+        print(f"{'REMOVE' if apply else 'WOULD REMOVE'} compiler cache {str(path)!r}: {size / GIB:.2f} GiB", flush=True)
+        if apply:
+            remove_tree(path)
+            if ledger:
+                ledger.record("cache", path, size)
+        total += 1
+    return total
+
+
+def cleanup_stale_codebase_memory_dbs(cache, days, apply, ledger=None):
+    """Prune idle codebase-memory-mcp SQLite index files not modified in `days` and not held open."""
+    cbm_dir = cache / "codebase-memory-mcp"
+    if not cbm_dir.is_dir() or cbm_dir.is_symlink():
+        return 0
+    now = time.time()
+    snapshot, _ = process_snapshot()
+    total = 0
+    for db in sorted(cbm_dir.glob("*.db")):
+        if db.is_symlink() or not db.is_file():
+            continue
+        try:
+            st = db.lstat()
+        except FileNotFoundError:
+            continue
+        if now - st.st_mtime < days * 86400 or active(db, snapshot):
+            continue
+        sidecars = [cbm_dir / f"{db.name}{suffix}" for suffix in ("-wal", "-shm")]
+        if any(sc.exists() and (now - sc.lstat().st_mtime < days * 86400 or active(sc, snapshot)) for sc in sidecars):
+            continue
+        size = st.st_blocks * 512 + sum(sc.lstat().st_blocks * 512 for sc in sidecars if sc.is_file() and not sc.is_symlink())
+        print(f"{'REMOVE' if apply else 'WOULD REMOVE'} stale codebase-memory DB {str(db)!r}: {size / GIB:.2f} GiB", flush=True)
+        if apply:
+            fresh, _ = process_snapshot()
+            if active(db, fresh) or any(sc.exists() and active(sc, fresh) for sc in sidecars):
+                continue
+            db.unlink(missing_ok=True)
+            for sc in sidecars:
+                if sc.is_file() and not sc.is_symlink():
+                    sc.unlink(missing_ok=True)
+            if ledger:
+                ledger.record("cbm-db", db, size)
+        total += 1
     return total
 
 
@@ -518,13 +847,13 @@ def cleanup_incremental(target, days, apply, ledger=None):
         if mounted or incomplete or time.time() - newest < days * 86400:
             continue
         snapshot, busy = process_snapshot()
-        if busy or active(target, snapshot):
+        if package_busy("cargo", busy) or active(target, snapshot):
             continue
         print(f"{'REMOVE' if apply else 'WOULD REMOVE'} Rust incremental cache {str(path)!r}: {size / GIB:.2f} GiB", flush=True)
         if apply:
             fresh_size, newest, mounted, incomplete = tree_usage(path)
             snapshot, busy = process_snapshot()
-            if busy or active(target, snapshot) or mounted or incomplete or time.time() - newest < days * 86400:
+            if package_busy("cargo", busy) or active(target, snapshot) or mounted or incomplete or time.time() - newest < days * 86400:
                 continue
             shutil.rmtree(path)
             if ledger:
@@ -575,26 +904,75 @@ def cleanup_idle_artifacts(roots, days, apply, ledger=None, rust_days=2, rust_ma
     return total
 
 
-def temp_entries(root, uid):
+def disposable_names(home):
+    """Built-in disposable /tmp names plus one regular expression per line from DISPOSABLE_FILE."""
+    path = home / DISPOSABLE_FILE
+    lines = [line.strip() for line in path.read_text().splitlines()] if path.is_file() else []
+    return re.compile("|".join([DISPOSABLE_TMP.pattern, *(line for line in lines if line and not line.startswith("#"))]))
+
+
+def temp_entries(root, uid, hours, disposable=DISPOSABLE_TMP):
+    """Yield (path, idle hours required), parents before children.
+
+    Claude scratch is judged per project, then per session, then per large scratch folder, so one
+    live session no longer protects gigabytes of its own finished work."""
     for path in sorted(root.iterdir()):
-        if path.name.startswith(PROTECTED_TMP_PREFIXES):
+        if path.name.startswith(PROTECTED_TMP_PREFIXES) or path.name == f"satori-{uid}":
             continue
         if path.name == f"claude-{uid}" and path.is_dir() and not path.is_symlink() and path.lstat().st_uid == uid:
-            yield from sorted(path.iterdir())
+            for project in sorted(path.iterdir()):
+                yield project, 24
+                if not project.is_dir() or project.is_symlink():
+                    continue
+                for session in sorted(project.iterdir()):
+                    yield session, 24
+                    scratch = session / "scratchpad"
+                    if session.is_symlink() or scratch.is_symlink() or not scratch.is_dir():
+                        continue
+                    for child in sorted(scratch.iterdir()):
+                        if child.is_dir() and not child.is_symlink() and tree_usage(child, best_effort=True)[0] >= CLAUDE_SCRATCH_MIN:
+                            yield child, hours
         else:
-            yield path
+            # A Git checkout may hold commits or edits that exist nowhere else.
+            checkout = (path / ".git").exists() if path.is_dir() and not path.is_symlink() else False
+            yield path, 24 if checkout else 1 if disposable.fullmatch(path.name) else hours
 
 
-def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
+def boot_time():
+    try:
+        return time.time() - float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError):
+        return 0.0
+
+
+def temp_idle(newest, hours, boot, now=None):
+    """Idle for a full day, or for `hours` while the computer was on.
+
+    Work paused by a restart or an overnight shutdown must not look abandoned at the next boot."""
+    now = time.time() if now is None else now
+    return now - newest >= 86400 or now - max(newest, boot) >= hours * 3600
+
+
+def keep_marked(path):
+    marker = path / KEEP_MARKER
+    try:
+        return time.time() - marker.lstat().st_mtime < KEEP_MARKER_DAYS * 86400
+    except OSError:
+        return False
+
+
+def cleanup_tmp(root, hours, max_bytes, apply, ledger=None, disposable=DISPOSABLE_TMP):
     if not root.is_dir() or root.is_symlink():
         print(f"KEEP temp {str(root)!r}: unavailable or linked")
         return 0
     before, _, _, incomplete_before = tree_usage(root, best_effort=True)
-    now = time.time()
+    boot = boot_time()
     snapshot, _ = process_snapshot()
     referenced = referenced_ancestors(snapshot)
-    eligible = []
-    for path in temp_entries(root, os.getuid()):
+    eligible, chosen = [], set()
+    for path, limit in temp_entries(root, os.getuid(), hours, disposable):
+        if any(parent in chosen for parent in path.parents):
+            continue
         try:
             info = path.lstat()
             if info.st_uid != os.getuid() or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
@@ -602,15 +980,16 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
             if path.is_symlink() or os.path.ismount(path) or path.parent.is_symlink():
                 continue
             size, newest, mounted, incomplete = tree_usage(path)
-            if mounted or incomplete or now - newest < days * 86400 or path in referenced:
+            if mounted or incomplete or not temp_idle(newest, limit, boot) or path in referenced or keep_marked(path):
                 continue
-            eligible.append((size, path, info.st_dev, info.st_ino))
+            eligible.append((size, path, info.st_dev, info.st_ino, limit))
+            chosen.add(path)
         except FileNotFoundError:
             continue
         except PermissionError:
             print(f"KEEP temp {str(path)!r}: cannot inspect")
     eligible.sort(reverse=True)
-    for size, path, _, _ in eligible[:20]:
+    for size, path, *_ in eligible[:20]:
         print(f"{'REMOVE' if apply else 'WOULD REMOVE'} temp {str(path)!r}: {size / GIB:.2f} GiB")
     if len(eligible) > 20:
         print(f"... and {len(eligible) - 20} smaller eligible temp entries")
@@ -619,7 +998,7 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
     removed = 0
     if apply:
         checked_at = 0.0
-        for size, path, device, inode in eligible:
+        for size, path, device, inode, limit in eligible:
             if time.monotonic() - checked_at > 5:
                 snapshot, _ = process_snapshot()
                 referenced = referenced_ancestors(snapshot)
@@ -629,7 +1008,7 @@ def cleanup_tmp(root, days, max_bytes, apply, ledger=None):
                 if (info.st_dev, info.st_ino) != (device, inode) or path.is_symlink() or path.parent.is_symlink() or path in referenced:
                     continue
                 _, newest, mounted, incomplete = tree_usage(path)
-                if mounted or incomplete or time.time() - newest < days * 86400:
+                if mounted or incomplete or not temp_idle(newest, limit, boot) or keep_marked(path):
                     continue
                 if stat.S_ISDIR(info.st_mode):
                     remove_tree(path)
@@ -695,8 +1074,8 @@ def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None):
         if stale_only and not oversized and time.time() - newest < days * 86400:
             print(f"KEEP cache {str(path)!r}: recently updated, {size / GIB:.2f} GiB")
             continue
-        snapshot, package_busy = process_snapshot()
-        if package_busy or active(path, snapshot):
+        snapshot, busy = process_snapshot()
+        if package_busy(name, busy) or active(path, snapshot):
             print(f"KEEP cache {str(path)!r}: package manager or cache currently in use")
             continue
         if name == "uv" and oversized:
@@ -725,8 +1104,8 @@ def cleanup_caches(home, days, apply, max_bytes=2 * GIB, ledger=None):
         for path in sorted(parent.iterdir()):
             if not path.is_dir() or path.is_symlink() or time.time() - newest_time(path) < days * 86400:
                 continue
-            snapshot, package_busy = process_snapshot()
-            if package_busy or active(path, snapshot):
+            snapshot, busy = process_snapshot()
+            if package_busy("npm", busy) or active(path, snapshot):
                 continue
             size = tree_usage(path)[0] if ledger else 0
             print(f"{'REMOVE' if apply else 'WOULD REMOVE'} stale download cache {str(path)!r}", flush=True)
@@ -765,6 +1144,22 @@ def print_host_usage(label, usage, vhd_budget):
         print(f"WARNING: WSL VHD allocation exceeds the {vhd_budget / GIB:.0f} GiB budget")
 
 
+def prune_old_ledgers(state, keep=30, max_age_days=30, apply=True):
+    """Keep recent deletion ledgers and prune stale ones so state dir stays bounded."""
+    ledgers = sorted(state.glob("deletions-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    cutoff = time.time() - max_age_days * 86400
+    removed = 0
+    for path in ledgers[keep:]:
+        try:
+            if path.stat().st_mtime < cutoff:
+                if apply:
+                    path.unlink()
+                removed += 1
+        except FileNotFoundError:
+            continue
+    return removed
+
+
 def report_large_caches(home):
     cache = Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache")))
     if not cache.is_dir() or cache.is_symlink():
@@ -782,6 +1177,15 @@ def report_large_caches(home):
     print("Largest caches without an automatic deletion rule (sizes are not reclaim estimates):")
     for size, path, incomplete in sorted(items, reverse=True)[:10]:
         print(f"  {str(path)!r}: {'at least ' if incomplete else ''}{size / GIB:.2f} GiB")
+
+
+def disk_pressure(free, tmp_hours):
+    """Return (level, /tmp idle hours) for the free bytes on Windows C:."""
+    if free is not None:
+        for limit, level, hours in PRESSURE:
+            if free < limit * GIB:
+                return level, min(hours, tmp_hours)
+    return "normal", tmp_hours
 
 
 def due_skip_reason(stamp, interval_hours, max_load, force_hours, now=None, loadavg=Path("/proc/loadavg")):
@@ -802,19 +1206,21 @@ def due_skip_reason(stamp, interval_hours, max_load, force_hours, now=None, load
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Preview stale WSL caches and safe worktrees; add --apply to clean. Keeps models, browsers, installed tools, user data and unmerged work.")
     parser.add_argument("--apply", action="store_true", help="perform cleanup (default: preview only)")
-    parser.add_argument("--days", type=int, default=3, help="minimum worktree inactivity in days (default: 3)")
-    parser.add_argument("--artifact-days", type=int, default=7, help="minimum checkout inactivity before removing manifest-backed build/dependency directories (default: 7)")
+    parser.add_argument("--days", type=int, default=2, help="minimum worktree inactivity in days (default: 2)")
+    parser.add_argument("--artifact-days", type=int, default=3, help="minimum checkout inactivity before removing manifest-backed build/dependency directories (default: 3)")
     parser.add_argument("--archive-days", type=int, default=3, help="archive then remove worktrees with local work idle this long (default: 3)")
     parser.add_argument("--archive-max-gib", type=int, default=1, help="keep a worktree whose non-generated local files exceed this size (default: 1)")
-    parser.add_argument("--idle-cache-days", type=int, default=14, help="remove ~/.cache entries not read or written within this many days (default: 14)")
+    parser.add_argument("--idle-cache-days", type=int, default=7, help="remove ~/.cache entries not written within this many days (default: 7)")
+    parser.add_argument("--claive-days", type=int, default=7, help="remove settled ~/.local/state/claive sessions older than this many days (default: 7)")
+    parser.add_argument("--relay-days", type=int, default=1, help="remove Dot relay artifact tickets unchanged for this many days, except open routes' current tickets (default: 1)")
     parser.add_argument("--rust-cache-days", type=int, default=2, help="minimum incremental compiler cache inactivity (default: 2)")
     parser.add_argument("--rust-target-max-gib", type=int, default=5, help="prune idle incremental caches when a Rust target exceeds this size (default: 5)")
     parser.add_argument("--cache-days", type=int, default=2, help="keep download caches updated within this many days (default: 2)")
     parser.add_argument("--cache-max-gib", type=int, default=2, help="clean a package download cache above this size even when recently updated (default: 2)")
-    parser.add_argument("--tmp-days", type=int, default=1, help="minimum temp inactivity in days (default: 1)")
+    parser.add_argument("--tmp-hours", type=int, default=12, help="minimum temp inactivity in hours of uptime; 6 below 40 GiB free on C:, 3 below 15 GiB (default: 12)")
     parser.add_argument("--tmp-max-gib", type=int, default=16, help="warn when /tmp stays above this size after safe cleanup (default: 16)")
     parser.add_argument("--vhd-budget-gib", type=int, default=150, help="warn when discovered WSL VHD allocation exceeds this size (default: 150)")
-    parser.add_argument("--root", action="append", type=Path, help="repository/worktree root; repeat to replace ~/repo, ~/worktrees and ~/work")
+    parser.add_argument("--root", action="append", type=Path, help="repository/worktree root; repeat to replace ~/repo, ~/worktrees, ~/work, ~/.t3/worktrees, ~/.codex/worktrees, and ~/.local/state/claive")
     parser.add_argument("--skip-caches", action="store_true")
     parser.add_argument("--skip-worktrees", action="store_true")
     parser.add_argument("--skip-artifacts", action="store_true")
@@ -825,12 +1231,20 @@ def main(argv=None):
     parser.add_argument("--interval-hours", type=float, default=20, help="with --daily-when-idle, minimum hours since the last successful --apply (default: 20)")
     parser.add_argument("--max-load", type=float, default=0.7, help="with --daily-when-idle, maximum 5-minute load average per CPU (default: 0.7)")
     args = parser.parse_args(argv)
-    if min(args.days, args.artifact_days, args.rust_cache_days, args.rust_target_max_gib, args.cache_days, args.tmp_days, args.cache_max_gib, args.tmp_max_gib, args.vhd_budget_gib, args.archive_days, args.archive_max_gib, args.idle_cache_days) < 1:
+    if min(args.days, args.artifact_days, args.rust_cache_days, args.rust_target_max_gib, args.cache_days, args.tmp_hours, args.cache_max_gib, args.tmp_max_gib, args.vhd_budget_gib, args.archive_days, args.archive_max_gib, args.idle_cache_days, args.claive_days, args.relay_days) < 1:
         parser.error("age and size limits must be at least one")
     if os.geteuid() == 0:
         parser.error("run as your normal WSL user, not root")
     home = Path.home()
-    roots = [path.expanduser().absolute() for path in (args.root or [home / "repo", home / "worktrees", home / "work"])]
+    default_roots = [
+        home / "repo",
+        home / "worktrees",
+        home / "work",
+        home / ".t3/worktrees",
+        home / ".codex/worktrees",
+        home / ".local/state/claive",
+    ]
+    roots = [path.expanduser().absolute() for path in (args.root or default_roots)]
     state = Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state"))) / "wsl-housekeeping"
     state.mkdir(parents=True, exist_ok=True)
     with (state / "lock").open("a") as lock:
@@ -840,13 +1254,14 @@ def main(argv=None):
             print("SKIP: another housekeeping run is active")
             return 0
         stamp = state / "last-success"
-        if args.daily_when_idle and (reason := due_skip_reason(stamp, args.interval_hours, args.max_load, 72)):
+        host_before = host_usage(home)
+        level, tmp_hours = disk_pressure(host_before[0] if host_before else None, args.tmp_hours)
+        if args.daily_when_idle and (reason := due_skip_reason(stamp, args.interval_hours, float("inf") if level == "critical" else args.max_load, 72)):
             print(f"SKIP: {reason}")
             return 0
         ledger = DeletionLedger(state) if args.apply else None
         try:
-            print(f"Mode: {'APPLY' if args.apply else 'DRY RUN'}; worktrees: {args.days}+ days; artifacts: {args.artifact_days}+ days; Rust incremental: {args.rust_cache_days}+ days in targets over {args.rust_target_max_gib} GiB; caches: {args.cache_days}+ days or over {args.cache_max_gib} GiB; idle caches: {args.idle_cache_days}+ days; archive worktrees with local work: {'off' if args.skip_archive else f'{args.archive_days}+ days'}; temp: {args.tmp_days}+ days", flush=True)
-            host_before = host_usage(home)
+            print(f"Mode: {'APPLY' if args.apply else 'DRY RUN'}; worktrees: {args.days}+ days; artifacts: {args.artifact_days}+ days; Rust incremental: {args.rust_cache_days}+ days in targets over {args.rust_target_max_gib} GiB; caches: {args.cache_days}+ days or over {args.cache_max_gib} GiB; idle caches: {args.idle_cache_days}+ days; archive worktrees with local work: {'off' if args.skip_archive else f'{args.archive_days}+ days'}; temp: {tmp_hours}+ hours; C: pressure: {level}", flush=True)
             print_host_usage("Before:", host_before, args.vhd_budget_gib * GIB)
             before = shutil.disk_usage(home).free
             archive = None if args.skip_archive else args.archive_days
@@ -856,9 +1271,17 @@ def main(argv=None):
             caches = 0 if args.skip_caches else cleanup_caches(home, args.cache_days, args.apply, args.cache_max_gib * GIB, ledger)
             if not args.skip_caches:
                 caches += cleanup_codex_releases(home, args.cache_days, args.apply, ledger)
+                caches += cleanup_old_versions(home, args.apply, ledger)
+                caches += cleanup_superseded_builds(home, args.apply, ledger)
+                caches += cleanup_agent_leftovers(home, args.apply, ledger)
+                caches += cleanup_compiler_caches(Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache"))), args.cache_days, args.apply, ledger)
+                caches += cleanup_claive_sessions(home, args.claive_days, args.apply, ledger)
+                caches += cleanup_relay_artifacts(home, args.relay_days, args.apply, ledger)
             if not args.skip_idle_caches:
-                caches += cleanup_idle_cache_dirs(Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache"))), args.idle_cache_days, args.apply, ledger)
-            temp = 0 if args.skip_tmp else cleanup_tmp(Path("/tmp"), args.tmp_days, args.tmp_max_gib * GIB, args.apply, ledger)
+                xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", str(home / ".cache")))
+                caches += cleanup_idle_cache_dirs(xdg_cache, args.idle_cache_days, args.apply, ledger)
+                caches += cleanup_stale_codebase_memory_dbs(xdg_cache, args.idle_cache_days, args.apply, ledger)
+            temp = 0 if args.skip_tmp else cleanup_tmp(Path("/tmp"), tmp_hours, args.tmp_max_gib * GIB, args.apply, ledger, disposable_names(home))
             reclaimed = (shutil.disk_usage(home).free - before) / 2**30
             print(f"Done: {trees} worktrees, {artifacts} idle artifacts, {caches} cache actions, {temp} temp entries; Linux free-space change {reclaimed:+.2f} GiB")
             host_after = host_usage(home)
@@ -869,6 +1292,14 @@ def main(argv=None):
                 print(f"Observed C: free-space change {(host_after[0] - host_before[0]) / GIB:+.2f} GiB (includes other Windows activity)")
                 if host_before[1] is not None and host_after[1] is not None:
                     print(f"Observed WSL VHD allocation change {(host_after[1] - host_before[1]) / GIB:+.2f} GiB")
+            if host_after is not None and host_after[1] is not None:
+                linux_used = shutil.disk_usage(home).used
+                sparse_gap = host_after[1] - linux_used
+                if sparse_gap > 5 * GIB:
+                    print(f"NOTE: the WSL disk file holds ~{sparse_gap / GIB:.1f} GiB that Linux has free; new Linux files reuse it. 'wsl --compact' refuses sparse disk files, and turning sparse off first needs C: space for the file's full length")
+            pruned_ledgers = prune_old_ledgers(state, apply=args.apply)
+            if pruned_ledgers:
+                print(f"{'Pruned' if args.apply else 'Would prune'} {pruned_ledgers} old deletion ledger(s)")
             if ledger and ledger.file is not None:
                 print(f"Deletion manifest: {ledger.path}; estimated selected size {ledger.used / GIB:.2f} GiB")
             if args.apply:

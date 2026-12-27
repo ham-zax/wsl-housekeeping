@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -16,6 +18,25 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("housekeeping", Path(__file__).with_name("housekeeping.py"))
 hk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hk)
+
+
+class LiveSockets(unittest.TestCase):
+    def test_idle_directory_holding_a_bound_socket_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live, stale = Path(tmp) / "daemon-dir", Path(tmp) / "leftover"
+            live.mkdir()
+            stale.mkdir()
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(live / "s"))
+                old = time.time() - 3 * 86400
+                for path in (live / "s", live, stale):
+                    os.utime(path, (old, old))
+                self.assertIn(live / "s", hk.bound_sockets())
+                # No process refers to it by path; only the socket table does.
+                with patch.object(hk, "inspect_process", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+                    hk.cleanup_tmp(Path(tmp), 6, 0, True)
+            self.assertTrue(live.exists())
+            self.assertFalse(stale.exists())
 
 
 class WorktreeSafety(unittest.TestCase):
@@ -506,24 +527,28 @@ class TempSafety(unittest.TestCase):
             temp = root / "tmp"
             temp.mkdir()
             old, recent, protected = temp / "old", temp / "recent", temp / "tmux-123"
+            satori = temp / f"satori-{os.getuid()}"
+            satori_temp = temp / "satori-registry-abc"
             claude = temp / f"claude-{os.getuid()}"
             nested = claude / "old-project"
             outside = root / "important"
-            for path in [old, recent, protected, nested, outside]:
+            for path in [old, recent, protected, satori, satori_temp, nested, outside]:
                 path.mkdir(parents=True)
                 (path / "file").write_text("keep or remove")
             (temp / "linked").symlink_to(outside, target_is_directory=True)
             stale = time.time() - 2 * 86400
-            for path in [old, old / "file", protected, protected / "file", nested, nested / "file"]:
+            for path in [old, old / "file", protected, protected / "file", satori, satori / "file", satori_temp, satori_temp / "file", nested, nested / "file"]:
                 os.utime(path, (stale, stale))
             with patch.object(hk, "process_snapshot", return_value=(set(), False)), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(hk.cleanup_tmp(temp, 1, 16 * hk.GIB, False), 2)
+                self.assertEqual(hk.cleanup_tmp(temp, 1, 16 * hk.GIB, False), 3)
                 self.assertTrue(old.exists())
-                self.assertEqual(hk.cleanup_tmp(temp, 1, 16 * hk.GIB, True), 2)
+                self.assertEqual(hk.cleanup_tmp(temp, 1, 16 * hk.GIB, True), 3)
             self.assertFalse(old.exists())
+            self.assertFalse(satori_temp.exists())
             self.assertFalse(nested.exists())
             self.assertTrue(recent.exists())
             self.assertTrue(protected.exists())
+            self.assertTrue(satori.exists())
             self.assertTrue(outside.exists())
             self.assertTrue((temp / "linked").is_symlink())
 
@@ -584,6 +609,240 @@ class TempSafety(unittest.TestCase):
             self.assertFalse(removable.exists())
 
 
+class RelayArtifacts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.agent = self.home / ".local/share/dot-relay/artifacts/dot2/film/lead"
+        self.state = self.home / ".local/state/dot-relay"
+        self.state.mkdir(parents=True)
+        self.route(ticket="AB-3")
+        for patcher in (
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home / ".local/state")}),
+            patch.object(hk, "process_snapshot", return_value=(set(), False)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def route(self, **state):
+        (self.state / "AB.json").write_text(json.dumps(state))
+
+    def ticket(self, name, days):
+        path = self.agent / name / "C1/frames"
+        path.mkdir(parents=True)
+        (path / "0001.png").write_text("frame")
+        (path.parent / "result.md").write_text("finding")
+        old = time.time() - days * 86400
+        for entry in [*(self.agent / name).rglob("*"), self.agent / name]:
+            os.utime(entry, (old, old))
+        return self.agent / name
+
+    def test_each_ticket_is_judged_alone_and_reports_survive(self):
+        old, recent, current = self.ticket("AB-1", 3), self.ticket("AB-2", 0), self.ticket("AB-3", 3)
+        self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, False), 1)
+        self.assertTrue(old.exists())
+        self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists() and current.exists())
+        archive, = (self.home / ".local/state/wsl-housekeeping/relay-reports").glob("*.tar.gz")
+        with tarfile.open(archive) as bundle:
+            self.assertEqual(bundle.getnames(), ["dot2/film/lead/AB-1/C1/result.md"])
+
+    def test_retired_route_ticket_is_removed_unless_pending(self):
+        current = self.ticket("AB-3", 3)
+        self.route(ticket="AB-3", retired=True, pending={"ref": "x"})
+        self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 0)
+        self.route(ticket="AB-3", retired=True)
+        self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 1)
+        self.assertFalse(current.exists())
+
+    def test_unreadable_route_state_keeps_everything(self):
+        old = self.ticket("AB-1", 3)
+        (self.state / "AB.json").write_text("{")
+        self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 0)
+        self.assertTrue(old.exists())
+
+    def test_live_process_keeps_ticket(self):
+        old = self.ticket("AB-1", 3)
+        with patch.object(hk, "process_snapshot", return_value=({old / "C1"}, False)):
+            self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 0)
+        self.assertTrue(old.exists())
+
+    def test_failed_report_archive_keeps_ticket(self):
+        old = self.ticket("AB-1", 3)
+        with patch.object(hk.tarfile, "open", side_effect=PermissionError("full")):
+            self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 0)
+        self.assertTrue(old.exists())
+
+    def test_read_only_directories_are_removed(self):
+        old = self.ticket("AB-1", 3)
+        (old / "C1/frames").chmod(0o555)
+        (old / "C1").chmod(0o555)
+        self.assertEqual(hk.cleanup_relay_artifacts(self.home, 1, True), 1)
+        self.assertFalse(old.exists())
+
+
+class AggressiveRules(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.boot = time.time() - 100 * 3600
+        for patcher in (
+            patch.object(hk, "process_snapshot", side_effect=lambda: (self.live, False)),
+            patch.object(hk, "boot_time", side_effect=lambda: self.boot),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.live = set()
+
+    def aged(self, relative, hours, size=1, directory=False):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        inner = path
+        if directory:
+            path.mkdir()
+            inner = path / "file"
+        inner.write_bytes(b"x" * size)
+        old = time.time() - hours * 3600
+        for entry in {inner, path}:
+            os.utime(entry, (old, old))
+        return path
+
+    def quiet(self, function, *args):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return function(*args)
+
+    def clean(self, hours=6):
+        return self.quiet(hk.cleanup_tmp, self.root, hours, 16 * hk.GIB, True)
+
+    def test_pressure_tightens_the_temp_limit(self):
+        self.assertEqual(hk.disk_pressure(100 * hk.GIB, 12), ("normal", 12))
+        self.assertEqual(hk.disk_pressure(39 * hk.GIB, 12), ("low", 6))
+        self.assertEqual(hk.disk_pressure(3 * hk.GIB, 12), ("critical", 3))
+        self.assertEqual(hk.disk_pressure(3 * hk.GIB, 1), ("critical", 1))
+        self.assertEqual(hk.disk_pressure(None, 12), ("normal", 12))
+
+    def test_temp_uses_hours_and_restart_does_not_age_work(self):
+        old, recent = self.aged("render-a", 7, directory=True), self.aged("render-b", 5, directory=True)
+        self.boot = time.time() - 3600
+        self.assertEqual(self.clean(), 0)
+        self.boot = time.time() - 100 * 3600
+        self.assertEqual(self.clean(), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+
+    def test_day_old_temp_goes_even_after_a_restart(self):
+        old = self.aged("render", 25, directory=True)
+        self.boot = time.time() - 60
+        self.assertEqual(self.clean(), 1)
+        self.assertFalse(old.exists())
+
+    def test_disposable_names_need_one_hour_but_lookalikes_do_not_match(self):
+        gone = [self.aged(name, 2, directory=True) for name in ("com.google.Chrome.AbC123", ".com.google.Chrome.x1", "puppeteer_dev_profile-1")]
+        kept = [self.aged(name, 2, directory=True) for name in ("fixture-draft-1", "fixture-aB3", "com.google.Chrome")]
+        self.assertEqual(self.clean(), len(gone))
+        self.assertFalse(any(path.exists() for path in gone))
+        self.assertTrue(all(path.exists() for path in kept))
+
+    def test_local_file_adds_disposable_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.assertEqual(hk.disposable_names(home).pattern, hk.DISPOSABLE_TMP.pattern)
+            names = home / hk.DISPOSABLE_FILE
+            names.parent.mkdir(parents=True)
+            names.write_text("# mine\n\nfixture-\\w+\n")
+            pattern = hk.disposable_names(home)
+        self.assertTrue(pattern.fullmatch("fixture-aB3") and pattern.fullmatch("puppeteer_dev-1"))
+        self.assertFalse(pattern.fullmatch("my-fixture-aB3") or pattern.fullmatch("anything"))
+
+    def test_marker_live_use_and_checkouts_protect_temp(self):
+        marked, live, checkout = (self.aged(name, 8, directory=True) for name in ("marked", "live", "checkout"))
+        (marked / hk.KEEP_MARKER).touch()
+        old = time.time() - 8 * 3600
+        for path in (marked / hk.KEEP_MARKER, marked):
+            os.utime(path, (old, old))
+        (checkout / ".git").mkdir()
+        for path in (checkout / ".git", checkout):
+            os.utime(path, (old, old))
+        self.live = {live / "file"}
+        self.assertEqual(self.clean(), 0)
+        self.assertTrue(marked.exists() and live.exists() and checkout.exists())
+
+    def test_large_finished_scratch_goes_while_the_session_stays(self):
+        scratch = f"claude-{os.getuid()}/project/session/scratchpad"
+        with patch.object(hk, "CLAUDE_SCRATCH_MIN", 64 * 1024):
+            large, small = self.aged(f"{scratch}/large", 8, 200_000, True), self.aged(f"{scratch}/small", 8, 1, True)
+            running = self.aged(f"{scratch}/running", 1, 200_000, True)
+            self.assertEqual(self.clean(), 1)
+        self.assertFalse(large.exists())
+        self.assertTrue(small.exists() and running.exists())
+
+    def test_superseded_builds_keep_newest_linked_and_recent(self):
+        build = ".local/share/aistudio2api-build"
+        versions = [self.aged(f"{build}/aistudio2api.v0.{n}", 24 * (10 - n)) for n in range(1, 6)]
+        backups = [self.aged(f"repo/aistudio2api/aistudio2api-v1/aistudio2api.bak-{n}", 24 * (10 - n)) for n in (1, 2)]
+        original = self.aged("repo/aistudio2api/aistudio2api-v1/aistudio2api.orig", 900)
+        packages = self.aged(f"{build}/source-v1/web/node_modules", 72, directory=True)
+        source = self.aged(f"{build}/source-v1/main.go", 72)
+        (self.root / ".local/bin").mkdir(parents=True)
+        (self.root / ".local/bin/tool").symlink_to(versions[0])
+        self.assertEqual(self.quiet(hk.cleanup_superseded_builds, self.root, True), 4)
+        self.assertEqual([path.exists() for path in versions], [True, False, False, True, True])
+        self.assertEqual([path.exists() for path in backups], [False, True])
+        self.assertFalse(packages.exists())
+        self.assertTrue(source.exists() and original.exists())
+
+    def test_agent_leftovers_keep_open_recent_and_unknown_files(self):
+        logs = ".t3/userdata/logs/provider"
+        rotated, opened = self.aged(f"{logs}/a.log.1", 72), self.aged(f"{logs}/b.log.2", 72)
+        current, unknown = self.aged(f"{logs}/c.log", 72), self.aged(f"{logs}/notes.sqlite", 900)
+        clone, other = self.aged(".codex/.tmp/git-aB3xYz", 48, directory=True), self.aged(".codex/.tmp/plugins", 900, directory=True)
+        self.live = {opened}
+        self.assertEqual(self.quiet(hk.cleanup_agent_leftovers, self.root, False), 2)
+        self.assertTrue(rotated.exists() and clone.exists())
+        self.assertEqual(self.quiet(hk.cleanup_agent_leftovers, self.root, True), 2)
+        self.assertFalse(rotated.exists() or clone.exists())
+        self.assertTrue(opened.exists() and current.exists() and unknown.exists() and other.exists())
+
+    def test_compiler_cache_goes_only_when_idle_or_oversized_and_unused(self):
+        cache = self.aged("go-build", 1, 9000, directory=True)
+        self.assertEqual(self.quiet(hk.cleanup_compiler_caches, self.root, 2, True), 0)
+        with patch.dict(hk.COMPILER_CACHES, {"go-build": 4096}):
+            with patch.object(hk, "process_snapshot", return_value=(set(), {"go"})):
+                self.assertEqual(self.quiet(hk.cleanup_compiler_caches, self.root, 2, True), 0)
+            self.assertEqual(self.quiet(hk.cleanup_compiler_caches, self.root, 2, True), 1)
+        self.assertFalse(cache.exists())
+
+    def test_idle_cache_with_git_work_is_kept(self):
+        plain = self.aged("cache/plain", 400, directory=True)
+        bundle = self.aged("cache/parked/work.bundle", 400)
+        checkout = self.aged("cache/clone/.git", 400, directory=True)
+        old = time.time() - 400 * 3600
+        for path in (bundle.parent, checkout.parent):
+            os.utime(path, (old, old))
+        self.assertEqual(self.quiet(hk.cleanup_idle_cache_dirs, self.root / "cache", 7, True), 1)
+        self.assertFalse(plain.exists())
+        self.assertTrue(bundle.exists() and checkout.exists())
+
+    def test_one_package_manager_does_not_protect_another(self):
+        self.assertFalse(hk.package_busy("pnpm", {"uv"}))
+        self.assertTrue(hk.package_busy("uv", {"uv"}))
+        self.assertTrue(hk.package_busy("pnpm", True))
+        self.assertFalse(hk.package_busy("pnpm", False))
+
+    def test_package_managers_are_recognised_from_command_lines(self):
+        process = self.root / "77"
+        (process / "fd").mkdir(parents=True)
+        (process / "status").write_text("State:\tS (sleeping)\n")
+        for comm, command, expected in (("node", b"node\0/usr/lib/npm-cli.js\0", {"npm"}), ("node", b"node\0/x/pnpm.cjs\0", {"pnpm"}),
+                                        ("uvx", b"uvx\0", {"uv"}), ("pip3", b"pip3\0", {"pip"}), ("node", b"node\0/x/server.js\0", set())):
+            (process / "comm").write_text(comm)
+            (process / "cmdline").write_bytes(command)
+            self.assertEqual(hk.inspect_process(process)[1], expected)
+
+
 class HostReport(unittest.TestCase):
     def test_only_wsl_budget_emits_a_threshold_warning(self):
         output = io.StringIO()
@@ -592,6 +851,31 @@ class HostReport(unittest.TestCase):
         self.assertIn("Windows C: 1.00 GiB free", output.getvalue())
         self.assertIn("WSL VHD allocation exceeds", output.getvalue())
         self.assertNotIn("C: is below", output.getvalue())
+
+    def test_zombie_process_is_skipped_without_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "999999"
+            proc.mkdir()
+            (proc / "status").write_text("Name:\tpython\nState:\tZ (zombie)\n")
+            (proc / "comm").write_text("python\n")
+            (proc / "cmdline").write_bytes(b"")
+            self.assertIsNone(hk.inspect_process(proc))
+            paths, busy = hk.process_snapshot(proc_root=Path(tmp))
+            self.assertEqual(paths, set())
+            self.assertFalse(busy)
+
+    def test_prune_old_ledgers_keeps_recent_and_deletes_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            old_ts = time.time() - 40 * 86400
+            for i in range(5):
+                p = state / f"deletions-{i}.jsonl"
+                p.write_text("{}\n")
+                if i < 3:
+                    os.utime(p, (old_ts + i, old_ts + i))
+            removed = hk.prune_old_ledgers(state, keep=2, max_age_days=30, apply=True)
+            self.assertEqual(removed, 3)
+            self.assertEqual(len(list(state.glob("deletions-*.jsonl"))), 2)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ tar -xzf ARCHIVE/untracked.tar.gz -C PATH
 A worktree whose local files exceed 1 GiB (`--archive-max-gib`) is kept.
 `--skip-archive` disables the rule. Locked worktrees are never archived.
 
-For a checkout idle for at least seven days (`--artifact-days`), the script can
+For a checkout idle for at least three days (`--artifact-days`), the script can
 also remove ignored `target`, `node_modules`, `.next`, `.turbo`, or `.venv`
 directories up to three levels deep when a manifest that recreates them sits
 beside them: `Cargo.toml`/`Cargo.lock`, `package.json` or a JavaScript lockfile,
@@ -100,20 +100,55 @@ Individual old npx environments and Node download archives use the two-day
 cutoff. Active package managers and caches they reference are protected.
 
 Other `~/.cache` entries are treated as disposable once nothing inside them has
-been written for 14 days (`--idle-cache-days`; `--skip-idle-caches` disables
-it). Access times are ignored because file indexers read every file daily.
+been written for seven days (`--idle-cache-days`; `--skip-idle-caches` disables
+it). An entry containing a Git checkout or bundle is kept. Access times are ignored because file indexers read every file daily.
 Hugging Face models, Playwright, Puppeteer, and Cypress browsers, and x-growth
 browser run profiles are judged per model, browser version, or run. The uv,
 pip, and Yarn caches use the rules above instead. Downloaded Codex app-server
 releases are removed except `current`, the newest other release, and any
 release a live process uses.
 
-The script also removes your own `/tmp` entries untouched for at least one day.
-It checks the newest file inside each entry and live process references before
-removing anything. Protected socket and session directories are skipped. Claude
-scratch subdirectories are considered individually, so a recent session does
-not keep old scratch from the same parent forever. `/tmp` above 16 GiB after
-eligible cleanup is reported for inspection; recent or active files are kept.
+Dot relay artifacts under `~/.local/share/dot-relay/artifacts` are pruned one
+ticket at a time after one day without changes (`--relay-days`). The current
+ticket of every unretired route is kept, as is anything a live process uses. If
+any route file is unreadable, nothing is removed. Markdown reports, patches and
+MP4 films up to 25 MiB from a removed ticket are kept for 30 days in
+`~/.local/state/wsl-housekeeping/relay-reports/`. Frames, larger videos, logs and
+source copies are not kept. `--skip-caches` disables this rule.
+
+Go and Zig build caches are dropped after two idle days or above 1 GiB. A running
+package manager protects only its own cache.
+
+Superseded tool files are removed one day after they were last written: AIStudio2API
+builds beyond the newest two, installed AIStudio2API backups beyond the newest, its old
+SpiderMonkey builds and source `node_modules`, Claude Code versions beyond the newest
+two, older Muse binaries, and `agy.*.old`. A version that a command in `~/.local/bin`
+links to, or that is running, is kept.
+
+Rotated T3 logs go after two days and other T3 logs after seven. Abandoned Codex
+plugin clones and marketplace backups in `~/.codex/.tmp` go after one day.
+
+The script also removes your own idle `/tmp` entries. The limit tightens as Windows
+C: fills up:
+
+| Free space on C: | `/tmp` idle time |
+| --- | --- |
+| 40 GiB or more | 12 hours (`--tmp-hours`) |
+| Below 40 GiB | 6 hours |
+| Below 15 GiB | 3 hours, and the timer ignores CPU load |
+
+- These hours count only while WSL is running, so a restart or overnight shutdown does
+  not make paused work look abandoned. Anything untouched for a full day also goes.
+- Throwaway browser profiles need one hour. Add your own names, one regular expression
+  per line, in `~/.config/wsl-housekeeping/disposable-tmp`.
+- Git checkouts and whole Claude sessions keep a full day. Scratch folders of 50 MiB or
+  more inside a session are judged on their own, using the table above.
+- An entry containing a `.housekeeping-keep` file less than seven days old is kept.
+  Run `touch /tmp/NAME/.housekeeping-keep` to protect one.
+
+The newest file inside each entry and live process references are checked before removal.
+Protected socket and session directories are skipped. `/tmp` above 16 GiB after cleanup
+is reported.
 
 Each run reports the WSL VHD's allocated size and Windows C: free space before
 and after cleanup. The 150 GiB WSL budget raises a warning when exceeded.
